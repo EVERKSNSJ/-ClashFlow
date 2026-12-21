@@ -1,0 +1,6 @@
+{
+  "name": "ClashFlow",
+  "description": "Сборщик YAML-конфигураций Clash/Mihomo из VLESS, HY2, Trojan и JSON с гибкими селекторами маршрутизации и мобильным режимом обхода БС",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
