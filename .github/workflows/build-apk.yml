@@ -3,9 +3,13 @@ name: Build APK
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -13,16 +17,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Restore debug keystore
         run: |
@@ -49,9 +53,53 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
 
+      - name: Prepare APK file
+        run: |
+          APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          mkdir -p dist
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            cp "$APK_SRC" "dist/ClashFlow-${{ github.ref_name }}.apk"
+          else
+            cp "$APK_SRC" "dist/ClashFlow-latest.apk"
+          fi
+
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ClashFlow-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: dist/*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          APK_FILE=$(ls dist/*.apk | head -n 1)
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+            TITLE="ClashFlow $TAG"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$APK_FILE" --clobber
+            else
+              gh release create "$TAG" "$APK_FILE" \
+                --title "$TITLE" \
+                --notes "Автоматическая сборка APK для тега $TAG (commit ${GITHUB_SHA::7})." \
+                --latest
+            fi
+          else
+            TAG="latest"
+            TITLE="ClashFlow (последняя сборка)"
+            NOTES="Автоматическая сборка APK из ветки ${{ github.ref_name }} (commit ${GITHUB_SHA::7}, run #${{ github.run_number }})."
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --target "${{ github.sha }}" --latest
+              gh release upload "$TAG" "$APK_FILE" --clobber
+            else
+              gh release create "$TAG" "$APK_FILE" \
+                --title "$TITLE" \
+                --notes "$NOTES" \
+                --target "${{ github.sha }}" \
+                --latest
+            fi
+          fi
