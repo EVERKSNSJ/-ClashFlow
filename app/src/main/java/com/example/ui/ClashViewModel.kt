@@ -57,6 +57,8 @@ data class ClashUiState(
     val vaultState: VaultState = VaultState(),
     val vaultFeedback: String? = null,
     val lastHappEncryptedHint: DeepLinkParseOutcome.EncryptedHapp? = null,
+    val lastFetchStatus: String? = null,
+    val savedCryptKeyCount: Int = 0,
     val isFetchingLink: Boolean = false,
     val showImportSheet: Boolean = false,
     val editingNode: ProxyNode? = null,
@@ -80,7 +82,12 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     private val _vaultUnlocked = MutableStateFlow(false)
     private val _vaultState = MutableStateFlow(vaultManager.readState(false))
     private val _vaultFeedback = MutableStateFlow<String?>(null)
+    private val netPrefs by lazy {
+        application.getSharedPreferences("clashflow_net_prefs", android.content.Context.MODE_PRIVATE)
+    }
     private val _lastHappHint = MutableStateFlow<DeepLinkParseOutcome.EncryptedHapp?>(null)
+    private val _lastFetchStatus = MutableStateFlow<String?>(null)
+    private val _savedCryptKeyCount = MutableStateFlow(0)
     private val _isFetchingLink = MutableStateFlow(false)
     private val _updateState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
 
@@ -107,8 +114,11 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         combine(_vaultState, _vaultFeedback, _lastHappHint, _isFetchingLink, _isCreatingSelector) { vs, vf, hint, fetching, creatingSel ->
             VaultUiFlags(vs, vf, hint, fetching, creatingSel)
         },
-        _updateState
-    ) { data, flags, vaultFlags, updateState ->
+        combine(_updateState, _lastFetchStatus, _savedCryptKeyCount) { us, status, keyCount ->
+            Triple(us, status, keyCount)
+        }
+    ) { data, flags, vaultFlags, extra ->
+        val (updateState, fetchStatus, savedKeyCount) = extra
         val filtered = when (flags.filter) {
             NodeFilter.ALL -> data.nodes
             NodeFilter.VLESS -> data.nodes.filter { it.protocol == ProxyProtocol.VLESS }
@@ -129,6 +139,8 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
             vaultState = vaultFlags.vaultState,
             vaultFeedback = vaultFlags.feedback,
             lastHappEncryptedHint = vaultFlags.happHint,
+            lastFetchStatus = fetchStatus,
+            savedCryptKeyCount = savedKeyCount,
             isFetchingLink = vaultFlags.isFetching,
             showImportSheet = flags.showImportSheet,
             editingNode = flags.editingNode,
@@ -146,6 +158,7 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.ensureDefaultsSeeded()
         }
+        _savedCryptKeyCount.value = HappIncyParser.countPrivateKeys(loadSavedCryptKeysRaw())
         checkForUpdates(silent = true)
     }
 
@@ -395,14 +408,34 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
 
     // === Happ crypt1-5 & INCY Link Processor ===
     private val anonHwid: String by lazy {
-        val prefs = application.getSharedPreferences("clashflow_net_prefs", android.content.Context.MODE_PRIVATE)
-        prefs.getString("anon_hwid", null)?.takeIf { it.isNotBlank() } ?: run {
+        netPrefs.getString("anon_hwid", null)?.takeIf { it.isNotBlank() } ?: run {
             val bytes = ByteArray(8)
             java.security.SecureRandom().nextBytes(bytes)
             val generated = bytes.joinToString("") { "%02x".format(it) }
-            prefs.edit().putString("anon_hwid", generated).apply()
+            netPrefs.edit().putString("anon_hwid", generated).apply()
             generated
         }
+    }
+
+    private fun loadSavedCryptKeysRaw(): String = netPrefs.getString("crypt_keys_raw", "").orEmpty()
+
+    fun saveCryptKeysRaw(raw: String) {
+        val count = HappIncyParser.countPrivateKeys(raw)
+        if (count > 0) {
+            netPrefs.edit().putString("crypt_keys_raw", raw).apply()
+            _savedCryptKeyCount.value = count
+            _lastFetchStatus.value = "Сохранено ключей для Happ: $count"
+            viewModelScope.launch { _messages.emit("Загружено ключей: $count") }
+        } else {
+            _lastFetchStatus.value = "В файле не найдены PKCS#8 PRIVATE KEY (нужен crypt5-keys.json или PEM)"
+            viewModelScope.launch { _messages.emit("Ключи не найдены в файле") }
+        }
+    }
+
+    fun clearSavedCryptKeys() {
+        netPrefs.edit().remove("crypt_keys_raw").apply()
+        _savedCryptKeyCount.value = 0
+        _lastFetchStatus.value = "Сохранённые ключи очищены"
     }
 
     fun processHappOrIncyLink(
@@ -411,22 +444,29 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         userAgent: SubscriptionUserAgent = SubscriptionUserAgent.AUTO
     ) {
         _lastHappHint.value = null
-        when (val outcome = HappIncyParser.parseLink(rawInput, rsaPrivateKeyPem, userAgent)) {
+        _lastFetchStatus.value = null
+        val effectiveKeys = rsaPrivateKeyPem.trim().ifBlank { loadSavedCryptKeysRaw() }
+        when (val outcome = HappIncyParser.parseLink(rawInput, effectiveKeys, userAgent)) {
             is DeepLinkParseOutcome.DirectContent -> {
                 importRawText(outcome.payload, closeSheet = false)
+                _lastFetchStatus.value = "Импортировано из: ${outcome.label}"
             }
             is DeepLinkParseOutcome.SubscriptionUrl -> {
                 val effectiveUa = if (userAgent == SubscriptionUserAgent.AUTO) outcome.suggestedUserAgent else userAgent
-                fetchAndImportSubscription(outcome.label, outcome.url, effectiveUa, rsaPrivateKeyPem)
+                fetchAndImportSubscription(outcome.label, outcome.url, effectiveUa, effectiveKeys)
             }
             is DeepLinkParseOutcome.EncryptedHapp -> {
                 _lastHappHint.value = outcome
-                viewModelScope.launch {
-                    val marker = if (outcome.markerSuffix.isNotEmpty()) ", =${outcome.markerSuffix}" else ""
-                    _messages.emit("Обнаружен ${outcome.source} ${outcome.version} (${outcome.payloadBytes} байт$marker). Нужен ключ или web-decryptor.")
+                val msg = if (outcome.rsaBytes > 0) {
+                    "Обнаружен ${outcome.source} ${outcome.version} (AEAD ${outcome.payloadBytes} Б + RSA ${outcome.rsaBytes} Б)"
+                } else {
+                    "Обнаружен ${outcome.source} ${outcome.version} (${outcome.payloadBytes} Б)"
                 }
+                _lastFetchStatus.value = msg
+                viewModelScope.launch { _messages.emit(msg) }
             }
             is DeepLinkParseOutcome.Error -> {
+                _lastFetchStatus.value = outcome.message
                 viewModelScope.launch { _messages.emit(outcome.message) }
             }
         }
@@ -453,13 +493,17 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
                     return@onSuccess
                 }
                 val parsed = repository.importRawText(body)
-                if (parsed.nodes.isNotEmpty()) {
-                    _messages.emit("$label: узлов ${parsed.nodes.size} (UA: ${fetch.usedUserAgent})")
+                val statusMsg = if (parsed.nodes.isNotEmpty()) {
+                    "$label: узлов ${parsed.nodes.size} (UA: ${fetch.usedUserAgent})"
                 } else {
-                    _messages.emit("$label загружена (UA: ${fetch.usedUserAgent}), но совместимые узлы не найдены")
+                    "$label загружена (UA: ${fetch.usedUserAgent}), но совместимые узлы не найдены"
                 }
+                _lastFetchStatus.value = statusMsg
+                _messages.emit(statusMsg)
             }.onFailure { err ->
-                _messages.emit("Ошибка $label: ${err.message ?: "нет связи"}")
+                val errMsg = "Ошибка $label: ${err.message ?: "нет связи"}"
+                _lastFetchStatus.value = errMsg
+                _messages.emit(errMsg)
             }
         }
     }

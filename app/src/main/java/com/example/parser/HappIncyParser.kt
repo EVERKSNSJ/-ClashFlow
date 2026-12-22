@@ -32,6 +32,14 @@ data class SubscriptionFetchResult(
     val statusCode: Int
 )
 
+data class CryptChunkLayout(
+    val symmetricPayload: ByteArray?,
+    val rsaBlock: ByteArray?,
+    val combinedBytes: ByteArray?,
+    val markerSuffix: String,
+    val totalBytes: Int
+)
+
 sealed class DeepLinkParseOutcome {
     data class DirectContent(val label: String, val payload: String) : DeepLinkParseOutcome()
     data class SubscriptionUrl(
@@ -43,6 +51,7 @@ sealed class DeepLinkParseOutcome {
         val source: String,
         val version: String,
         val payloadBytes: Int,
+        val rsaBytes: Int,
         val markerSuffix: String,
         val originalLink: String,
         val rawPayload: String,
@@ -55,6 +64,7 @@ object HappIncyParser {
 
     const val HAPP_DECRYPTOR_GITHUB = "https://github.com/LeeeeT/happ-decryptor"
     const val HAPP_DECRYPTOR_WEB = "https://leeeet.dev/happ-decryptor/"
+    const val HAPP_KEYS_URL = "https://github.com/LeeeeT/happ-decryptor/tree/main/public/data"
     private const val MAX_FETCH_BYTES = 2 * 1024 * 1024 // 2 MB
 
     private val encryptedSchemeRegex = Regex("^(happ|incy)://(crypt[1-5]?)/(.+)$", RegexOption.IGNORE_CASE)
@@ -83,20 +93,20 @@ object HappIncyParser {
         if (trimmed.startsWith("happ://add/", ignoreCase = true)) {
             val inner = urlDecodeSafe(trimmed.substringAfter("happ://add/")).trim()
             val ua = if (preferredUa == SubscriptionUserAgent.AUTO) SubscriptionUserAgent.HAPP else preferredUa
-            return classifyInnerPayload("Happ", inner, ua)
+            return classifyInnerPayload("Happ", inner, ua, keyMaterialInput)
         }
 
         // 3. INCY add / import
         if (trimmed.startsWith("incy://add/", ignoreCase = true)) {
             val inner = urlDecodeSafe(trimmed.substringAfter("incy://add/")).trim()
             val ua = if (preferredUa == SubscriptionUserAgent.AUTO) SubscriptionUserAgent.INCY else preferredUa
-            return classifyInnerPayload("INCY", inner, ua)
+            return classifyInnerPayload("INCY", inner, ua, keyMaterialInput)
         }
         if (trimmed.startsWith("incy://import/", ignoreCase = true)) {
             val inner = urlDecodeSafe(trimmed.substringAfter("incy://import/")).trim()
             val decoded = tryBase64Decode(inner) ?: inner
             val ua = if (preferredUa == SubscriptionUserAgent.AUTO) SubscriptionUserAgent.INCY else preferredUa
-            return classifyInnerPayload("INCY", decoded, ua)
+            return classifyInnerPayload("INCY", decoded, ua, keyMaterialInput)
         }
 
         // 4. Plain HTTP(S) subscription URL
@@ -154,8 +164,9 @@ object HappIncyParser {
         return when (effective) {
             SubscriptionUserAgent.INCY -> listOf(
                 "INCY/2.5.1/android",
-                "INCY/2.5.1/ios",
+                "INCY/2.5.1/ios CFNetwork/1568.200.51 Darwin/24.1.0",
                 "INCY/2.5.1",
+                "incy/2.5.1",
                 "Happ/4.2.1/android",
                 "ClashFlow/1.0 mihomo"
             )
@@ -181,16 +192,48 @@ object HappIncyParser {
         }.distinct()
     }
 
-    fun stripTrailingCryptMarker(payload: String): Pair<String, String> {
-        val compact = payload.replace("\\s+".toRegex(), "")
-        val match = trailingHexMarkerRegex.find(compact)
-        return if (match != null) {
-            val marker = match.groupValues[1].lowercase()
-            // Preserve the trailing '=' padding belonging to Base64
-            compact.dropLast(marker.length) to marker
-        } else {
-            compact to ""
+    /**
+     * Parses both single-blob crypt1–4 links and two-part crypt5 links:
+     *   happ://crypt5/<b64(aead_payload)>=<b64(rsa_key_block)>=<2-hex-marker>
+     */
+    fun parseCryptChunkLayout(rawPayload: String): CryptChunkLayout {
+        val compact = rawPayload.replace("\\s+".toRegex(), "")
+        val markerMatch = trailingHexMarkerRegex.find(compact)
+        val marker = markerMatch?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+        val body = if (markerMatch != null) compact.dropLast(marker.length + 1) else compact
+
+        // Split on '=' separating distinct Base64 chunks (happ://crypt5/<sym>=<rsa>=ff)
+        val chunks = body.split("=").filter { it.isNotEmpty() }
+        if (chunks.size >= 2) {
+            val decodedChunks = chunks.mapNotNull { tryBase64DecodeBytes(it) }
+            if (decodedChunks.size >= 2) {
+                val sym = decodedChunks[0]
+                val rsa = decodedChunks[1]
+                return CryptChunkLayout(
+                    symmetricPayload = sym,
+                    rsaBlock = rsa,
+                    combinedBytes = rsa + sym,
+                    markerSuffix = marker,
+                    totalBytes = decodedChunks.sumOf { it.size }
+                )
+            }
         }
+
+        // Single Base64 payload (legacy crypt1-4 or single-blob crypt5)
+        val singleBody = if (markerMatch != null) compact.dropLast(marker.length) else compact
+        val singleBytes = tryBase64DecodeBytes(singleBody)
+        return CryptChunkLayout(
+            symmetricPayload = null,
+            rsaBlock = singleBytes,
+            combinedBytes = singleBytes,
+            markerSuffix = marker,
+            totalBytes = singleBytes?.size ?: compact.length
+        )
+    }
+
+    fun countPrivateKeys(raw: String): Int {
+        if (raw.isBlank()) return 0
+        return runCatching { extractPrivateKeys(raw).size }.getOrDefault(0)
     }
 
     private fun handleEncryptedLink(
@@ -201,39 +244,51 @@ object HappIncyParser {
         keyMaterialInput: String,
         preferredUa: SubscriptionUserAgent
     ): DeepLinkParseOutcome {
-        val (cleanedPayload, markerSuffix) = stripTrailingCryptMarker(payload)
-        val decodedBytes = tryBase64DecodeBytes(cleanedPayload)
+        val layout = parseCryptChunkLayout(payload)
         val sourceTitle = if (source == "incy") "INCY" else "Happ"
         val suggestedUa = if (preferredUa == SubscriptionUserAgent.AUTO) {
             if (source == "incy") SubscriptionUserAgent.INCY else SubscriptionUserAgent.HAPP
         } else preferredUa
 
-        // Try local decryption when user supplies PKCS#8 PEM key(s) or crypt5-keys.json
-        if (keyMaterialInput.isNotBlank() && decodedBytes != null) {
-            val privateKeys = extractPrivateKeys(keyMaterialInput)
+        val rsaLen = layout.rsaBlock?.size ?: 0
+        val symLen = layout.symmetricPayload?.size ?: 0
+
+        val privateKeys = if (keyMaterialInput.isNotBlank()) extractPrivateKeys(keyMaterialInput) else emptyList()
+        if (privateKeys.isNotEmpty()) {
             for (pk in privateKeys) {
-                val decrypted = tryDecryptWithPrivateKey(decodedBytes, pk, version)
+                val decrypted = tryDecryptLayoutWithKey(layout, pk, version)
                 if (decrypted != null) {
-                    return classifyInnerPayload("$sourceTitle $version", decrypted.trim(), suggestedUa)
+                    return classifyInnerPayload("$sourceTitle $version", decrypted.trim(), suggestedUa, keyMaterialInput)
                 }
             }
         }
 
-        val markerText = if (markerSuffix.isNotEmpty()) ", маркер =$markerSuffix" else ""
-        val hint = if (keyMaterialInput.isNotBlank()) {
-            "Введённый ключ не подошёл к $sourceTitle $version$markerText. Проверьте PKCS#8 PEM / crypt5-keys.json или скопируйте ссылку и откройте leeeet.dev/happ-decryptor."
-        } else when (version) {
-            "crypt5" -> "Формат $sourceTitle crypt5 (гибрид RSA + ChaCha20-Poly1305$markerText). Встроенного закрытого ключа в приложении нет — вставьте свой PKCS#8 PEM / crypt5-keys.json или нажмите «Открыть сайт», чтобы расшифровать в leeeet.dev/happ-decryptor."
-            else -> "Формат $sourceTitle $version (RSA-контейнер$markerText). Вставьте приватный PKCS#8 PEM-ключ или нажмите «Открыть сайт» для локальной расшифровки в leeeet.dev/happ-decryptor."
+        val layoutDetail = if (symLen > 0 && rsaLen > 0) {
+            "AEAD $symLen Б + RSA $rsaLen Б"
+        } else {
+            "${layout.totalBytes} Б"
+        }
+        val markerText = if (layout.markerSuffix.isNotEmpty()) ", =${layout.markerSuffix}" else ""
+
+        val hint = when {
+            keyMaterialInput.isNotBlank() && privateKeys.isEmpty() ->
+                "Ключ не распознан. Загрузите файл crypt5-keys.json или PKCS#8 PEM из LeeeeT/happ-decryptor (public/data)."
+            privateKeys.isNotEmpty() ->
+                "Проверено ключей: ${privateKeys.size}, но ни один не подошёл к $sourceTitle $version ($layoutDetail$markerText). Проверьте свежесть crypt5-keys.json или нажмите «Открыть сайт»."
+            version == "crypt5" ->
+                "Структура $sourceTitle crypt5 распознана ($layoutDetail$markerText). Для расшифровки внутри приложения загрузите файл crypt5-keys.json (из GitHub LeeeeT/happ-decryptor → public/data) кнопкой «Файл ключа», либо нажмите «Открыть сайт»."
+            else ->
+                "Структура $sourceTitle $version распознана ($layoutDetail$markerText). Загрузите PKCS#8 PEM / JSON-ключ кнопкой «Файл ключа» или нажмите «Открыть сайт»."
         }
 
         return DeepLinkParseOutcome.EncryptedHapp(
             source = sourceTitle,
             version = version,
-            payloadBytes = decodedBytes?.size ?: cleanedPayload.length,
-            markerSuffix = markerSuffix,
+            payloadBytes = if (symLen > 0) symLen else layout.totalBytes,
+            rsaBytes = rsaLen,
+            markerSuffix = layout.markerSuffix,
             originalLink = originalLink,
-            rawPayload = cleanedPayload,
+            rawPayload = payload,
             hint = hint
         )
     }
@@ -241,7 +296,8 @@ object HappIncyParser {
     private fun classifyInnerPayload(
         sourceLabel: String,
         inner: String,
-        suggestedUa: SubscriptionUserAgent
+        suggestedUa: SubscriptionUserAgent,
+        keyMaterialInput: String
     ): DeepLinkParseOutcome {
         return when {
             inner.startsWith("https://", ignoreCase = true) || inner.startsWith("http://", ignoreCase = true) -> {
@@ -252,7 +308,7 @@ object HappIncyParser {
                 }
             }
             inner.startsWith("happ://", ignoreCase = true) || inner.startsWith("incy://", ignoreCase = true) -> {
-                parseLink(inner, preferredUa = suggestedUa)
+                parseLink(inner, keyMaterialInput, suggestedUa)
             }
             inner.isNotBlank() -> DeepLinkParseOutcome.DirectContent(sourceLabel, inner)
             else -> DeepLinkParseOutcome.Error("Пустые данные внутри ссылки $sourceLabel")
@@ -260,8 +316,8 @@ object HappIncyParser {
     }
 
     /**
-     * Fetches subscription payload over HTTP(S) with INCY / Happ User-Agent matching
-     * and automatic retry across fallback User-Agents on HTTP 400/401/403/406.
+     * Fetches subscription payload over HTTP(S) with INCY / Happ User-Agent matching,
+     * optional device headers (with headerless fallback on 403), and error body diagnostics.
      */
     suspend fun fetchSubscription(
         urlString: String,
@@ -278,7 +334,18 @@ object HappIncyParser {
             val uaCandidates = candidateUserAgents(trimmedUrl, preferredUserAgent)
             var lastError: Exception? = null
 
-            for ((index, ua) in uaCandidates.withIndex()) {
+            // Attempt each UA; for Happ/INCY UAs first send full device headers, then fallback to UA-only if 403
+            val attempts = mutableListOf<Pair<String, Boolean>>()
+            for (ua in uaCandidates) {
+                val isAppUa = ua.startsWith("Happ/", ignoreCase = true) || ua.startsWith("INCY/", ignoreCase = true) || ua.startsWith("incy/", ignoreCase = true)
+                attempts += ua to isAppUa
+                if (isAppUa && deviceHwid.isNotBlank()) {
+                    attempts += ua to false
+                }
+            }
+
+            for ((index, pair) in attempts.withIndex()) {
+                val (ua, includeDeviceHeaders) = pair
                 val conn = (URL(trimmedUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 10_000
@@ -287,10 +354,10 @@ object HappIncyParser {
                     setRequestProperty("User-Agent", ua)
                     setRequestProperty("Accept", "*/*")
                     setRequestProperty("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8")
-                    if (ua.startsWith("Happ/", ignoreCase = true) || ua.startsWith("INCY/", ignoreCase = true)) {
+                    if (includeDeviceHeaders) {
                         setRequestProperty("X-Device-OS", "Android")
                         setRequestProperty("X-Ver-OS", "15")
-                        setRequestProperty("X-Device-Model", "Android")
+                        setRequestProperty("X-Device-Model", "Pixel")
                         if (deviceHwid.isNotBlank()) {
                             setRequestProperty("X-HWID", deviceHwid)
                         }
@@ -326,8 +393,17 @@ object HappIncyParser {
                         )
                     }
 
-                    lastError = IllegalStateException("HTTP $code (User-Agent: $ua)")
-                    val shouldRetry = code in setOf(400, 401, 403, 406) && index < uaCandidates.lastIndex
+                    val errSnippet = runCatching {
+                        conn.errorStream?.bufferedReader()?.use { it.readText() }
+                            ?.replace(Regex("<[^>]+>"), " ")
+                            ?.replace(Regex("\\s+"), " ")
+                            ?.trim()
+                            ?.take(120)
+                    }.getOrNull().orEmpty()
+                    val detail = if (errSnippet.isNotBlank()) " — $errSnippet" else ""
+                    lastError = IllegalStateException("HTTP $code (UA: $ua)$detail")
+
+                    val shouldRetry = code in setOf(400, 401, 403, 406) && index < attempts.lastIndex
                     if (!shouldRetry) {
                         throw lastError
                     }
@@ -351,7 +427,7 @@ object HappIncyParser {
     }
 
     /**
-     * Extracts one or more PKCS#8 RSA private keys from raw PEM text or a JSON bundle (e.g. crypt5-keys.json).
+     * Extracts one or more PKCS#8 RSA private keys from raw PEM text or a JSON bundle (crypt5-keys.json).
      */
     internal fun extractPrivateKeys(raw: String): List<PrivateKey> {
         val pemStrings = mutableListOf<String>()
@@ -370,7 +446,8 @@ object HappIncyParser {
         val kf = KeyFactory.getInstance("RSA")
         return pemStrings.distinct().mapNotNull { pem ->
             runCatching {
-                val clean = pem
+                val normalized = pem.replace("\\n", "\n")
+                val clean = normalized
                     .replace("-----BEGIN PRIVATE KEY-----", "")
                     .replace("-----END PRIVATE KEY-----", "")
                     .replace("\\s+".toRegex(), "")
@@ -403,52 +480,95 @@ object HappIncyParser {
         }
     }
 
-    private fun tryDecryptWithPrivateKey(ciphertext: ByteArray, privateKey: PrivateKey, version: String): String? {
-        // 1. Direct RSA block decryption (crypt1-crypt4)
+    private fun tryDecryptLayoutWithKey(
+        layout: CryptChunkLayout,
+        privateKey: PrivateKey,
+        version: String
+    ): String? {
+        // 1. Two-part crypt5 layout: symPayload (part 0) + rsaBlock (part 1, e.g., 512 bytes RSA-4096)
+        val sym = layout.symmetricPayload
+        val rsa = layout.rsaBlock
+        if (sym != null && rsa != null) {
+            val decrypted = tryDecryptHybridPair(sym, rsa, privateKey)
+            if (decrypted != null) return decrypted
+        }
+
+        // 2. Direct RSA block decryption (crypt1-crypt4)
+        val single = rsa ?: layout.combinedBytes ?: return null
         for (transformation in listOf("RSA/ECB/PKCS1Padding", "RSA/ECB/OAEPWithSHA-256AndMGF1Padding")) {
             runCatching {
                 val cipher = Cipher.getInstance(transformation)
                 cipher.init(Cipher.DECRYPT_MODE, privateKey)
-                val out = cipher.doFinal(ciphertext)
+                val out = cipher.doFinal(single)
                 val text = String(out, StandardCharsets.UTF_8)
                 if (looksLikeDecryptedText(text)) return text
             }
         }
 
-        // 2. Hybrid crypt5 attempt: RSA-wrapped 32-byte key (256/512 bytes) + ChaCha20-Poly1305 (12-byte nonce + ct + tag)
-        if (version == "crypt5" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val rsaBlockSizes = listOf(512, 256, 384)
-            for (blockSize in rsaBlockSizes) {
-                if (ciphertext.size <= blockSize + 28) continue
-                val rsaPart = ciphertext.copyOfRange(0, blockSize)
-                val symPart = ciphertext.copyOfRange(blockSize, ciphertext.size)
-                val symKey = tryUnwrapSessionKey(rsaPart, privateKey) ?: continue
-                if (symKey.size == 32) {
-                    val nonce = symPart.copyOfRange(0, 12)
-                    val aeadBody = symPart.copyOfRange(12, symPart.size)
-                    runCatching {
-                        val aead = Cipher.getInstance("ChaCha20-Poly1305")
-                        aead.init(Cipher.DECRYPT_MODE, SecretKeySpec(symKey, "ChaCha20"), IvParameterSpec(nonce))
-                        val plain = aead.doFinal(aeadBody)
-                        val text = String(plain, StandardCharsets.UTF_8)
-                        if (looksLikeDecryptedText(text)) return text
-                    }
-                }
+        // 3. Single-blob hybrid crypt5 fallback (RSA block concatenated before AEAD payload)
+        if (version == "crypt5" && layout.combinedBytes != null) {
+            val combined = layout.combinedBytes
+            for (blockSize in listOf(512, 256, 384)) {
+                if (combined.size <= blockSize + 28) continue
+                val rsaPart = combined.copyOfRange(0, blockSize)
+                val symPart = combined.copyOfRange(blockSize, combined.size)
+                val decrypted = tryDecryptHybridPair(symPart, rsaPart, privateKey)
+                if (decrypted != null) return decrypted
             }
         }
         return null
     }
 
-    private fun tryUnwrapSessionKey(rsaBlock: ByteArray, privateKey: PrivateKey): ByteArray? {
-        for (transformation in listOf("RSA/ECB/OAEPWithSHA-256AndMGF1Padding", "RSA/ECB/PKCS1Padding")) {
-            val res = runCatching {
+    private fun tryDecryptHybridPair(
+        symPayload: ByteArray,
+        rsaBlock: ByteArray,
+        privateKey: PrivateKey
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val paddings = listOf(
+            "RSA/ECB/OAEPWithSHA-256AndMGF1Padding",
+            "RSA/ECB/OAEPWithSHA-1AndMGF1Padding",
+            "RSA/ECB/PKCS1Padding"
+        )
+        for (transformation in paddings) {
+            val secretMaterial = runCatching {
                 val cipher = Cipher.getInstance(transformation)
                 cipher.init(Cipher.DECRYPT_MODE, privateKey)
                 cipher.doFinal(rsaBlock)
-            }.getOrNull()
-            if (res != null && res.size == 32) return res
+            }.getOrNull() ?: continue
+
+            val candidates = mutableListOf<Pair<ByteArray, ByteArray>>()
+            if (secretMaterial.size == 44) {
+                // key(32) + nonce(12) OR nonce(12) + key(32)
+                candidates += secretMaterial.copyOfRange(0, 32) to secretMaterial.copyOfRange(32, 44)
+                candidates += secretMaterial.copyOfRange(12, 44) to secretMaterial.copyOfRange(0, 12)
+            } else if (secretMaterial.size == 32 && symPayload.size > 28) {
+                // nonce(12) in symPayload prefix OR suffix
+                val nonceHead = symPayload.copyOfRange(0, 12)
+                val bodyHead = symPayload.copyOfRange(12, symPayload.size)
+                tryChaCha20Poly1305(secretMaterial, nonceHead, bodyHead)?.let { return it }
+
+                val nonceTail = symPayload.copyOfRange(symPayload.size - 12, symPayload.size)
+                val bodyTail = symPayload.copyOfRange(0, symPayload.size - 12)
+                tryChaCha20Poly1305(secretMaterial, nonceTail, bodyTail)?.let { return it }
+            }
+
+            for ((key, nonce) in candidates) {
+                tryChaCha20Poly1305(key, nonce, symPayload)?.let { return it }
+            }
         }
         return null
+    }
+
+    private fun tryChaCha20Poly1305(key: ByteArray, nonce: ByteArray, ciphertextAndTag: ByteArray): String? {
+        if (ciphertextAndTag.size <= 16) return null
+        return runCatching {
+            val aead = Cipher.getInstance("ChaCha20-Poly1305")
+            aead.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce))
+            val plain = aead.doFinal(ciphertextAndTag)
+            val text = String(plain, StandardCharsets.UTF_8)
+            if (looksLikeDecryptedText(text)) text else null
+        }.getOrNull()
     }
 
     private fun looksLikeDecryptedText(text: String): Boolean {

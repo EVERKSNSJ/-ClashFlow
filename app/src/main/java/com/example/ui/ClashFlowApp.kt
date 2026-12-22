@@ -360,6 +360,8 @@ fun ClashFlowApp(
                                     onUnlockVault = viewModel::unlockVault,
                                     onLockVault = viewModel::lockVault,
                                     onProcessHappIncy = viewModel::processHappOrIncyLink,
+                                    onSaveCryptKeys = viewModel::saveCryptKeysRaw,
+                                    onClearCryptKeys = viewModel::clearSavedCryptKeys,
                                     onCreateTotp = viewModel::createTotpProfile,
                                     onDeleteTotp = viewModel::deleteTotpProfile,
                                     onCheckUpdates = { viewModel.checkForUpdates(silent = false) },

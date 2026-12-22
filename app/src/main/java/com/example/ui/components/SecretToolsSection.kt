@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -86,11 +88,15 @@ fun SecretToolsSection(
     vaultState: VaultState,
     feedback: String?,
     lastHappHint: DeepLinkParseOutcome.EncryptedHapp?,
+    lastFetchStatus: String?,
+    savedCryptKeyCount: Int,
     isFetching: Boolean,
     totpProfiles: List<TotpProfile>,
     onUnlockVault: (String) -> Unit,
     onLockVault: () -> Unit,
     onProcessLink: (String, String, SubscriptionUserAgent) -> Unit,
+    onSaveCryptKeys: (String) -> Unit,
+    onClearCryptKeys: () -> Unit,
     onCreateTotp: (String) -> Unit,
     onDeleteTotp: (TotpProfile) -> Unit,
     onMessage: (String) -> Unit,
@@ -263,6 +269,24 @@ fun SecretToolsSection(
             var showPemField by remember { mutableStateOf(false) }
             var newTotpLabel by remember { mutableStateOf("") }
 
+            val keyFileLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    }.onSuccess { text ->
+                        if (!text.isNullOrBlank()) {
+                            onSaveCryptKeys(text)
+                        } else {
+                            onMessage("Файл ключа пустой")
+                        }
+                    }.onFailure {
+                        onMessage("Не удалось прочитать файл ключа")
+                    }
+                }
+            }
+
             // Live 1-second ticker for Google Authenticator TOTP countdown
             var nowEpochSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
             LaunchedEffect(Unit) {
@@ -401,15 +425,66 @@ fun SecretToolsSection(
                         }
                     }
 
+                    if (!lastFetchStatus.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Text(
+                                text = lastFetchStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
                     AnimatedVisibility(visible = showPemField) {
-                        OutlinedTextField(
-                            value = rsaPemInput,
-                            onValueChange = { rsaPemInput = it },
-                            modifier = Modifier.fillMaxWidth().height(104.dp),
-                            label = { Text("PKCS#8 Private Key PEM или crypt5-keys.json") },
-                            textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                            shape = RoundedCornerShape(12.dp)
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = rsaPemInput,
+                                onValueChange = { rsaPemInput = it },
+                                modifier = Modifier.fillMaxWidth().height(104.dp),
+                                label = { Text("PKCS#8 Private Key PEM или crypt5-keys.json") },
+                                textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = { keyFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Файл ключа", maxLines = 1, softWrap = false, fontSize = 12.sp)
+                                }
+                                if (rsaPemInput.isNotBlank()) {
+                                    Button(
+                                        onClick = {
+                                            onSaveCryptKeys(rsaPemInput)
+                                            rsaPemInput = ""
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Сохранить", maxLines = 1, softWrap = false, fontSize = 12.sp)
+                                    }
+                                } else if (savedCryptKeyCount > 0) {
+                                    TextButton(onClick = onClearCryptKeys) {
+                                        Text("Очистить ($savedCryptKeyCount)", maxLines = 1, softWrap = false, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                            TextButton(onClick = { openExternalUrl(HappIncyParser.HAPP_KEYS_URL) }) {
+                                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Открыть public/data (crypt5-keys.json)", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
 
                     // Reference helper when crypt1-5 container needs key or Happ decryptor tool
@@ -423,9 +498,14 @@ fun SecretToolsSection(
                                 modifier = Modifier.padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                val sizeInfo = if (lastHappHint.rsaBytes > 0) {
+                                    "AEAD ${lastHappHint.payloadBytes} Б + RSA ${lastHappHint.rsaBytes} Б"
+                                } else {
+                                    "${lastHappHint.payloadBytes} Б"
+                                }
                                 val markerLabel = if (lastHappHint.markerSuffix.isNotEmpty()) " • =${lastHappHint.markerSuffix}" else ""
                                 Text(
-                                    text = "${lastHappHint.source} ${lastHappHint.version} • ${lastHappHint.payloadBytes} байт$markerLabel",
+                                    text = "${lastHappHint.source} ${lastHappHint.version} • $sizeInfo$markerLabel",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = AlertAmber
                                 )
@@ -448,20 +528,20 @@ fun SecretToolsSection(
                                             openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_WEB)
                                         },
                                         shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.weight(1.35f)
+                                        modifier = Modifier.weight(1.25f)
                                     ) {
                                         Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
                                         Text("Открыть сайт", maxLines = 1, softWrap = false, fontSize = 12.sp)
                                     }
                                     OutlinedButton(
-                                        onClick = { openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_GITHUB) },
+                                        onClick = { keyFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                                         shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.weight(0.9f)
+                                        modifier = Modifier.weight(1.05f)
                                     ) {
-                                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("GitHub", maxLines = 1, softWrap = false, fontSize = 12.sp)
+                                        Text("Файл ключа", maxLines = 1, softWrap = false, fontSize = 12.sp)
                                     }
                                 }
                             }

@@ -118,12 +118,16 @@ class ProxyYamlEngineTest {
 
     @Test
     fun parsesHappAndIncyLinksAndUserAgents() {
-        val rawCrypt5 = "happ://crypt5/" + Base64.getEncoder().encodeToString("encrypted-demo-bytes".toByteArray()) + "ff"
+        val symPart = Base64.getEncoder().encodeToString(ByteArray(104) { (it + 1).toByte() }).trimEnd('=')
+        val rsaPart = Base64.getEncoder().encodeToString(ByteArray(512) { (it % 251).toByte() }).trimEnd('=')
+        val rawCrypt5 = "happ://crypt5/$symPart=$rsaPart=ff"
         val crypt = HappIncyParser.parseLink(rawCrypt5)
         assertTrue(crypt is DeepLinkParseOutcome.EncryptedHapp)
         val c5 = crypt as DeepLinkParseOutcome.EncryptedHapp
         assertEquals("crypt5", c5.version)
         assertEquals("Happ", c5.source)
+        assertEquals(104, c5.payloadBytes)
+        assertEquals(512, c5.rsaBytes)
         assertEquals("ff", c5.markerSuffix)
         assertEquals(rawCrypt5, c5.originalLink)
 
