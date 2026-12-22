@@ -26,6 +26,7 @@ import com.example.security.UnlockResult
 import com.example.security.VaultState
 import com.example.update.AppUpdateChecker
 import com.example.update.UpdateCheckState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class NodeFilter(val labelRu: String) {
     ALL("Все"),
@@ -158,7 +160,15 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.ensureDefaultsSeeded()
         }
-        _savedCryptKeyCount.value = HappIncyParser.countPrivateKeys(loadSavedCryptKeysRaw())
+        viewModelScope.launch {
+            val saved = loadSavedCryptKeysRaw()
+            if (saved.isNotBlank()) {
+                val count = withContext(Dispatchers.Default) {
+                    HappIncyParser.countPrivateKeys(saved)
+                }
+                _savedCryptKeyCount.value = count
+            }
+        }
         checkForUpdates(silent = true)
     }
 
@@ -420,15 +430,19 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadSavedCryptKeysRaw(): String = netPrefs.getString("crypt_keys_raw", "").orEmpty()
 
     fun saveCryptKeysRaw(raw: String) {
-        val count = HappIncyParser.countPrivateKeys(raw)
-        if (count > 0) {
-            netPrefs.edit().putString("crypt_keys_raw", raw).apply()
-            _savedCryptKeyCount.value = count
-            _lastFetchStatus.value = "Сохранено ключей для Happ: $count"
-            viewModelScope.launch { _messages.emit("Загружено ключей: $count") }
-        } else {
-            _lastFetchStatus.value = "В файле не найдены PKCS#8 PRIVATE KEY (нужен crypt5-keys.json или PEM)"
-            viewModelScope.launch { _messages.emit("Ключи не найдены в файле") }
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.Default) {
+                HappIncyParser.countPrivateKeys(raw)
+            }
+            if (count > 0) {
+                netPrefs.edit().putString("crypt_keys_raw", raw).apply()
+                _savedCryptKeyCount.value = count
+                _lastFetchStatus.value = "Сохранено ключей для Happ: $count"
+                _messages.emit("Загружено ключей: $count")
+            } else {
+                _lastFetchStatus.value = "В файле не найдены PKCS#8 PRIVATE KEY (нужен crypt5-keys.json или PEM)"
+                _messages.emit("Ключи не найдены в файле")
+            }
         }
     }
 
@@ -441,33 +455,41 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     fun processHappOrIncyLink(
         rawInput: String,
         rsaPrivateKeyPem: String = "",
-        userAgent: SubscriptionUserAgent = SubscriptionUserAgent.AUTO
+        userAgent: SubscriptionUserAgent = SubscriptionUserAgent.AUTO,
+        allowRedirect: Boolean = true
     ) {
         _lastHappHint.value = null
         _lastFetchStatus.value = null
-        val effectiveKeys = rsaPrivateKeyPem.trim().ifBlank { loadSavedCryptKeysRaw() }
-        when (val outcome = HappIncyParser.parseLink(rawInput, effectiveKeys, userAgent)) {
-            is DeepLinkParseOutcome.DirectContent -> {
-                importRawText(outcome.payload, closeSheet = false)
-                _lastFetchStatus.value = "Импортировано из: ${outcome.label}"
+        viewModelScope.launch {
+            val effectiveKeys = rsaPrivateKeyPem.trim().ifBlank { loadSavedCryptKeysRaw() }
+            _isFetchingLink.value = true
+            val outcome = withContext(Dispatchers.Default) {
+                HappIncyParser.parseLink(rawInput, effectiveKeys, userAgent)
             }
-            is DeepLinkParseOutcome.SubscriptionUrl -> {
-                val effectiveUa = if (userAgent == SubscriptionUserAgent.AUTO) outcome.suggestedUserAgent else userAgent
-                fetchAndImportSubscription(outcome.label, outcome.url, effectiveUa, effectiveKeys)
-            }
-            is DeepLinkParseOutcome.EncryptedHapp -> {
-                _lastHappHint.value = outcome
-                val msg = if (outcome.rsaBytes > 0) {
-                    "Обнаружен ${outcome.source} ${outcome.version} (AEAD ${outcome.payloadBytes} Б + RSA ${outcome.rsaBytes} Б)"
-                } else {
-                    "Обнаружен ${outcome.source} ${outcome.version} (${outcome.payloadBytes} Б)"
+            _isFetchingLink.value = false
+            when (outcome) {
+                is DeepLinkParseOutcome.DirectContent -> {
+                    importRawText(outcome.payload, closeSheet = false)
+                    _lastFetchStatus.value = "Импортировано из: ${outcome.label}"
                 }
-                _lastFetchStatus.value = msg
-                viewModelScope.launch { _messages.emit(msg) }
-            }
-            is DeepLinkParseOutcome.Error -> {
-                _lastFetchStatus.value = outcome.message
-                viewModelScope.launch { _messages.emit(outcome.message) }
+                is DeepLinkParseOutcome.SubscriptionUrl -> {
+                    val effectiveUa = if (userAgent == SubscriptionUserAgent.AUTO) outcome.suggestedUserAgent else userAgent
+                    fetchAndImportSubscription(outcome.label, outcome.url, effectiveUa, effectiveKeys, allowRedirect)
+                }
+                is DeepLinkParseOutcome.EncryptedHapp -> {
+                    _lastHappHint.value = outcome
+                    val msg = if (outcome.rsaBytes > 0) {
+                        "Обнаружен ${outcome.source} ${outcome.version} (AEAD ${outcome.payloadBytes} Б + RSA ${outcome.rsaBytes} Б)"
+                    } else {
+                        "Обнаружен ${outcome.source} ${outcome.version} (${outcome.payloadBytes} Б)"
+                    }
+                    _lastFetchStatus.value = msg
+                    _messages.emit(msg)
+                }
+                is DeepLinkParseOutcome.Error -> {
+                    _lastFetchStatus.value = outcome.message
+                    _messages.emit(outcome.message)
+                }
             }
         }
     }
@@ -476,7 +498,8 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         label: String,
         url: String,
         userAgent: SubscriptionUserAgent,
-        rsaPrivateKeyPem: String
+        rsaPrivateKeyPem: String,
+        allowRedirect: Boolean
     ) {
         viewModelScope.launch {
             _isFetchingLink.value = true
@@ -488,8 +511,8 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
             _isFetchingLink.value = false
             res.onSuccess { fetch ->
                 val body = fetch.body
-                if (body.startsWith("happ://", ignoreCase = true) || body.startsWith("incy://", ignoreCase = true)) {
-                    processHappOrIncyLink(body, rsaPrivateKeyPem, userAgent)
+                if (allowRedirect && (body.startsWith("happ://", ignoreCase = true) || body.startsWith("incy://", ignoreCase = true))) {
+                    processHappOrIncyLink(body, rsaPrivateKeyPem, userAgent, allowRedirect = false)
                     return@onSuccess
                 }
                 val parsed = repository.importRawText(body)

@@ -247,4 +247,51 @@ class ProxyYamlEngineTest {
         assertFalse(AppUpdateChecker.isSafeGitHubHttpsUrl("http://github.com/EVERKSNSJ/-ClashFlow"))
         assertFalse(AppUpdateChecker.isSafeGitHubHttpsUrl("https://evil.example.com/fake.apk"))
     }
+
+    @Test
+    fun parsesRawBase64JsonKeysAndDecryptsCrypt5Hybrid() {
+        val kpg = java.security.KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048)
+        val kp = kpg.generateKeyPair()
+
+        // Raw Base64 PKCS#8 DER string WITHOUT PEM headers (matches crypt5-keys.json format)
+        val rawBase64Key = Base64.getEncoder().encodeToString(kp.private.encoded)
+        val keysJson = JSONObject().apply {
+            put("testkey1", rawBase64Key)
+            put("nonkey", "hello-world")
+        }.toString()
+
+        assertEquals(1, HappIncyParser.countPrivateKeys(keysJson))
+
+        // Encrypt synthetic subscription URL with RSA-OAEP (SHA-256 + MGF1-SHA256) + ChaCha20-Poly1305
+        val expectedUrl = "https://sub.example.org/feed/test"
+        val symKey = ByteArray(32) { (it + 7).toByte() }
+        val nonce = ByteArray(12) { (it + 3).toByte() }
+
+        val aead = javax.crypto.Cipher.getInstance("ChaCha20-Poly1305")
+        aead.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(symKey, "ChaCha20"),
+            javax.crypto.spec.IvParameterSpec(nonce)
+        )
+        val ct = aead.doFinal(expectedUrl.toByteArray(Charsets.UTF_8))
+
+        val rsa = javax.crypto.Cipher.getInstance("RSA/ECB/OAEPPadding")
+        rsa.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            kp.public,
+            javax.crypto.spec.OAEPParameterSpec(
+                "SHA-256",
+                "MGF1",
+                java.security.spec.MGF1ParameterSpec.SHA256,
+                javax.crypto.spec.PSource.PSpecified.DEFAULT
+            )
+        )
+        val wrappedKey = rsa.doFinal(symKey + nonce)
+
+        val link = "happ://crypt5/${Base64.getEncoder().encodeToString(ct).trimEnd('=')}=${Base64.getEncoder().encodeToString(wrappedKey).trimEnd('=')}=ff"
+        val outcome = HappIncyParser.parseLink(link, keyMaterialInput = keysJson)
+        assertTrue(outcome is DeepLinkParseOutcome.SubscriptionUrl)
+        assertEquals(expectedUrl, (outcome as DeepLinkParseOutcome.SubscriptionUrl).url)
+    }
 }

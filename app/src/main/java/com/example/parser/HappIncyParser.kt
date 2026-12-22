@@ -13,10 +13,13 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
 import java.security.PrivateKey
+import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
 import javax.crypto.spec.SecretKeySpec
 
 enum class SubscriptionUserAgent(val labelRu: String, val primaryHeader: String) {
@@ -427,53 +430,61 @@ object HappIncyParser {
     }
 
     /**
-     * Extracts one or more PKCS#8 RSA private keys from raw PEM text or a JSON bundle (crypt5-keys.json).
+     * Extracts one or more PKCS#8 RSA private keys from raw PEM text, bare Base64 DER,
+     * or a JSON bundle (such as crypt5-keys.json where values are raw Base64 PKCS#8 DER strings).
      */
     internal fun extractPrivateKeys(raw: String): List<PrivateKey> {
-        val pemStrings = mutableListOf<String>()
+        val candidates = mutableListOf<String>()
         val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             runCatching {
-                collectPemStringsFromJson(if (trimmed.startsWith("{")) JSONObject(trimmed) else JSONArray(trimmed), pemStrings)
+                val root = if (trimmed.startsWith("{")) JSONObject(trimmed) else JSONArray(trimmed)
+                collectKeyCandidatesFromJson(root, candidates)
             }
         }
         val pemBlockRegex = Regex("-----BEGIN PRIVATE KEY-----[\\s\\S]*?-----END PRIVATE KEY-----")
-        pemBlockRegex.findAll(trimmed).forEach { pemStrings.add(it.value) }
-        if (pemStrings.isEmpty() && trimmed.length > 100 && !trimmed.contains("{")) {
-            pemStrings.add(trimmed)
+        pemBlockRegex.findAll(trimmed).forEach { candidates.add(it.value) }
+        if (candidates.isEmpty() && trimmed.length >= 400 && !trimmed.contains("{")) {
+            candidates.add(trimmed)
         }
 
         val kf = KeyFactory.getInstance("RSA")
-        return pemStrings.distinct().mapNotNull { pem ->
+        return candidates.distinct().mapNotNull { candidate ->
             runCatching {
-                val normalized = pem.replace("\\n", "\n")
+                val normalized = candidate.replace("\\n", "\n")
                 val clean = normalized
                     .replace("-----BEGIN PRIVATE KEY-----", "")
                     .replace("-----END PRIVATE KEY-----", "")
                     .replace("\\s+".toRegex(), "")
-                val keyBytes = Base64.getDecoder().decode(clean)
+                if (clean.length < 400) return@mapNotNull null
+                val keyBytes = tryBase64DecodeBytes(clean) ?: return@mapNotNull null
                 kf.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
             }.getOrNull()
         }
     }
 
-    private fun collectPemStringsFromJson(node: Any, out: MutableList<String>) {
+    private fun collectKeyCandidatesFromJson(node: Any, out: MutableList<String>) {
         when (node) {
             is JSONObject -> {
                 val keys = node.keys()
                 while (keys.hasNext()) {
                     val value = node.opt(keys.next()) ?: continue
-                    collectPemStringsFromJson(value, out)
+                    collectKeyCandidatesFromJson(value, out)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
                     val value = node.opt(i) ?: continue
-                    collectPemStringsFromJson(value, out)
+                    collectKeyCandidatesFromJson(value, out)
                 }
             }
             is String -> {
-                if (node.contains("BEGIN PRIVATE KEY")) {
+                val compact = node.replace("\\s+".toRegex(), "")
+                if (node.contains("BEGIN PRIVATE KEY") ||
+                    (compact.length >= 400 && compact.startsWith("MII"))
+                ) {
                     out.add(node)
                 }
             }
@@ -495,15 +506,8 @@ object HappIncyParser {
 
         // 2. Direct RSA block decryption (crypt1-crypt4)
         val single = rsa ?: layout.combinedBytes ?: return null
-        for (transformation in listOf("RSA/ECB/PKCS1Padding", "RSA/ECB/OAEPWithSHA-256AndMGF1Padding")) {
-            runCatching {
-                val cipher = Cipher.getInstance(transformation)
-                cipher.init(Cipher.DECRYPT_MODE, privateKey)
-                val out = cipher.doFinal(single)
-                val text = String(out, StandardCharsets.UTF_8)
-                if (looksLikeDecryptedText(text)) return text
-            }
-        }
+        val directDecrypt = tryDirectRsaDecrypt(single, privateKey)
+        if (directDecrypt != null) return directDecrypt
 
         // 3. Single-blob hybrid crypt5 fallback (RSA block concatenated before AEAD payload)
         if (version == "crypt5" && layout.combinedBytes != null) {
@@ -519,24 +523,54 @@ object HappIncyParser {
         return null
     }
 
+    private val oaepSpecs: List<OAEPParameterSpec> = listOf(
+        OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
+        OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT),
+        OAEPParameterSpec("SHA-1", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT)
+    )
+
+    private fun tryDirectRsaDecrypt(block: ByteArray, privateKey: PrivateKey): String? {
+        runCatching {
+            val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
+            cipher.init(Cipher.DECRYPT_MODE, privateKey)
+            val out = cipher.doFinal(block)
+            val text = String(out, StandardCharsets.UTF_8)
+            if (looksLikeDecryptedText(text)) return text
+        }
+        for (spec in oaepSpecs) {
+            runCatching {
+                val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding")
+                cipher.init(Cipher.DECRYPT_MODE, privateKey, spec)
+                val out = cipher.doFinal(block)
+                val text = String(out, StandardCharsets.UTF_8)
+                if (looksLikeDecryptedText(text)) return text
+            }
+        }
+        return null
+    }
+
     private fun tryDecryptHybridPair(
         symPayload: ByteArray,
         rsaBlock: ByteArray,
         privateKey: PrivateKey
     ): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
-        val paddings = listOf(
-            "RSA/ECB/OAEPWithSHA-256AndMGF1Padding",
-            "RSA/ECB/OAEPWithSHA-1AndMGF1Padding",
-            "RSA/ECB/PKCS1Padding"
-        )
-        for (transformation in paddings) {
-            val secretMaterial = runCatching {
-                val cipher = Cipher.getInstance(transformation)
-                cipher.init(Cipher.DECRYPT_MODE, privateKey)
-                cipher.doFinal(rsaBlock)
-            }.getOrNull() ?: continue
+        if (Build.VERSION.SDK_INT != 0 && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
 
+        val unwrappedSecrets = mutableListOf<ByteArray>()
+        for (spec in oaepSpecs) {
+            runCatching {
+                val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding")
+                cipher.init(Cipher.DECRYPT_MODE, privateKey, spec)
+                cipher.doFinal(rsaBlock)
+            }.getOrNull()?.let { unwrappedSecrets += it }
+        }
+        runCatching {
+            val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
+            cipher.init(Cipher.DECRYPT_MODE, privateKey)
+            cipher.doFinal(rsaBlock)
+        }.getOrNull()?.let { unwrappedSecrets += it }
+
+        for (secretMaterial in unwrappedSecrets) {
             val candidates = mutableListOf<Pair<ByteArray, ByteArray>>()
             if (secretMaterial.size == 44) {
                 // key(32) + nonce(12) OR nonce(12) + key(32)
