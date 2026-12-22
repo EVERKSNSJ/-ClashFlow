@@ -53,13 +53,20 @@ jobs:
           VAULT_TOTP_SECRET: ${{ secrets.VAULT_TOTP_SECRET }}
         run: |
           : > .env
+          echo "### Статус секретов владельца" >> "$GITHUB_STEP_SUMMARY"
           if [ -n "$VAULT_CODE_HASH" ]; then
             printf 'VAULT_CODE_HASH=%s\n' "$VAULT_CODE_HASH" >> .env
+            echo "- ✅ **VAULT_CODE_HASH**: подключён из GitHub Secrets" >> "$GITHUB_STEP_SUMMARY"
             echo "VAULT_CODE_HASH configured from GitHub Secrets."
+          else
+            echo "- ⚠️ **VAULT_CODE_HASH**: не задан" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -n "$VAULT_TOTP_SECRET" ]; then
             printf 'VAULT_TOTP_SECRET=%s\n' "$VAULT_TOTP_SECRET" >> .env
+            echo "- ✅ **VAULT_TOTP_SECRET** (Google Authenticator): подключён из GitHub Secrets" >> "$GITHUB_STEP_SUMMARY"
             echo "VAULT_TOTP_SECRET configured from GitHub Secrets."
+          else
+            echo "- ⚠️ **VAULT_TOTP_SECRET** (Google Authenticator): не задан" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Run unit tests
@@ -118,3 +125,5 @@ jobs:
                 --latest
             fi
           fi
+          echo "### Готовый релиз" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 📥 [Открыть страницу Releases](https://github.com/${{ github.repository }}/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
