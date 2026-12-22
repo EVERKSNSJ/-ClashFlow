@@ -2,13 +2,16 @@ package com.example.data
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import com.example.model.ConfigTarget
+import com.example.model.ExportFormat
 import com.example.model.ProfileSettings
 import com.example.model.ProxyNode
 import com.example.model.ProxyProtocol
+import com.example.model.RouterBundlePart
 import com.example.model.SelectorGroup
 import com.example.model.SelectorScope
 import com.example.model.SelectorType
-import com.example.model.YamlOutputMode
+import com.example.model.TotpProfile
 
 @Entity(tableName = "proxy_nodes")
 data class ProxyNodeEntity(
@@ -69,11 +72,30 @@ data class SelectorGroupEntity(
     val sortOrder: Int
 )
 
+@Entity(tableName = "totp_profiles")
+data class TotpProfileEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val label: String,
+    val issuer: String,
+    val base32Secret: String,
+    val createdAt: Long
+)
+
 @Entity(tableName = "profile_settings")
 data class ProfileSettingsEntity(
     @PrimaryKey val id: Int = 1,
-    val outputMode: String,
+    val target: String,
+    val exportFormat: String,
+    val routerBundlePart: String,
     val mixedPort: Int,
+    val routerRedirPort: Int,
+    val routerInterfaceName: String,
+    val useLocalSubscriptionProvider: Boolean,
+    val localSubscriptionUrl: String,
+    val magiTrickleDnsPort: Int,
+    val magiTrickleUpstreamDns: String,
+    val magiTrickleFakeIp: Boolean,
+    val hideRouterLocalHint: Boolean,
     val allowLan: Boolean,
     val logLevel: String,
     val ipv6: Boolean,
@@ -95,6 +117,15 @@ data class ProfileSettingsEntity(
     val bsRouteSubSelectorsViaBs: Boolean,
     val bsUseGeoData: Boolean,
     val globalClientFingerprint: String,
+    val enableEch: Boolean,
+    val echCustomConfig: String,
+    val enablePacketEncodingXudp: Boolean,
+    val enableTlsFragment: Boolean,
+    val enableSmux: Boolean,
+    val smuxProtocol: String,
+    val smuxMaxConnections: Int,
+    val preferHysteriaObfs: Boolean,
+    val enableGeoAutoUpdate: Boolean,
     val darkThemeOverride: Boolean?
 )
 
@@ -212,10 +243,36 @@ fun SelectorGroup.toEntity(): SelectorGroupEntity = SelectorGroupEntity(
     sortOrder = sortOrder
 )
 
+fun TotpProfileEntity.toDomain(): TotpProfile = TotpProfile(
+    id = id,
+    label = label,
+    issuer = issuer,
+    base32Secret = base32Secret,
+    createdAt = createdAt
+)
+
+fun TotpProfile.toEntity(): TotpProfileEntity = TotpProfileEntity(
+    id = id,
+    label = label,
+    issuer = issuer,
+    base32Secret = base32Secret,
+    createdAt = createdAt
+)
+
 fun ProfileSettingsEntity.toDomain(): ProfileSettings = ProfileSettings(
     id = id,
-    outputMode = runCatching { YamlOutputMode.valueOf(outputMode) }.getOrDefault(YamlOutputMode.STANDARD),
+    target = runCatching { ConfigTarget.valueOf(target) }.getOrDefault(ConfigTarget.ROUTER_MIHOMO_MAGITRICKLE),
+    exportFormat = runCatching { ExportFormat.valueOf(exportFormat) }.getOrDefault(ExportFormat.YAML),
+    routerBundlePart = runCatching { RouterBundlePart.valueOf(routerBundlePart) }.getOrDefault(RouterBundlePart.BOTH),
     mixedPort = mixedPort,
+    routerRedirPort = routerRedirPort,
+    routerInterfaceName = routerInterfaceName,
+    useLocalSubscriptionProvider = useLocalSubscriptionProvider,
+    localSubscriptionUrl = localSubscriptionUrl,
+    magiTrickleDnsPort = magiTrickleDnsPort,
+    magiTrickleUpstreamDns = magiTrickleUpstreamDns,
+    magiTrickleFakeIp = magiTrickleFakeIp,
+    hideRouterLocalHint = hideRouterLocalHint,
     allowLan = allowLan,
     logLevel = logLevel,
     ipv6 = ipv6,
@@ -237,13 +294,32 @@ fun ProfileSettingsEntity.toDomain(): ProfileSettings = ProfileSettings(
     bsRouteSubSelectorsViaBs = bsRouteSubSelectorsViaBs,
     bsUseGeoData = bsUseGeoData,
     globalClientFingerprint = globalClientFingerprint,
+    enableEch = enableEch,
+    echCustomConfig = echCustomConfig,
+    enablePacketEncodingXudp = enablePacketEncodingXudp,
+    enableTlsFragment = enableTlsFragment,
+    enableSmux = enableSmux,
+    smuxProtocol = smuxProtocol,
+    smuxMaxConnections = smuxMaxConnections,
+    preferHysteriaObfs = preferHysteriaObfs,
+    enableGeoAutoUpdate = enableGeoAutoUpdate,
     darkThemeOverride = darkThemeOverride
 )
 
 fun ProfileSettings.toEntity(): ProfileSettingsEntity = ProfileSettingsEntity(
     id = id,
-    outputMode = outputMode.name,
+    target = target.name,
+    exportFormat = exportFormat.name,
+    routerBundlePart = routerBundlePart.name,
     mixedPort = mixedPort,
+    routerRedirPort = routerRedirPort,
+    routerInterfaceName = routerInterfaceName,
+    useLocalSubscriptionProvider = useLocalSubscriptionProvider,
+    localSubscriptionUrl = localSubscriptionUrl,
+    magiTrickleDnsPort = magiTrickleDnsPort,
+    magiTrickleUpstreamDns = magiTrickleUpstreamDns,
+    magiTrickleFakeIp = magiTrickleFakeIp,
+    hideRouterLocalHint = hideRouterLocalHint,
     allowLan = allowLan,
     logLevel = logLevel,
     ipv6 = ipv6,
@@ -265,5 +341,14 @@ fun ProfileSettings.toEntity(): ProfileSettingsEntity = ProfileSettingsEntity(
     bsRouteSubSelectorsViaBs = bsRouteSubSelectorsViaBs,
     bsUseGeoData = bsUseGeoData,
     globalClientFingerprint = globalClientFingerprint,
+    enableEch = enableEch,
+    echCustomConfig = echCustomConfig,
+    enablePacketEncodingXudp = enablePacketEncodingXudp,
+    enableTlsFragment = enableTlsFragment,
+    enableSmux = enableSmux,
+    smuxProtocol = smuxProtocol,
+    smuxMaxConnections = smuxMaxConnections,
+    preferHysteriaObfs = preferHysteriaObfs,
+    enableGeoAutoUpdate = enableGeoAutoUpdate,
     darkThemeOverride = darkThemeOverride
 )

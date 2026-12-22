@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -50,7 +51,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.model.YamlOutputMode
+import com.example.model.ConfigTarget
+import com.example.model.ExportFormat
+import com.example.model.RouterBundlePart
 import com.example.ui.ClashUiState
 import com.example.ui.components.InfoPill
 import com.example.ui.components.YamlSyntaxHighlighter
@@ -61,24 +64,32 @@ import com.example.ui.theme.JetBrainsMonoFamily
 @Composable
 fun YamlPreviewScreen(
     uiState: ClashUiState,
-    onModeChange: (YamlOutputMode) -> Unit,
-    onCopyYaml: (String) -> Unit,
-    onSaveYaml: (String, String) -> Unit,
-    onShareYaml: (String, String) -> Unit,
+    onFormatChange: (ExportFormat) -> Unit,
+    onRouterPartChange: (RouterBundlePart) -> Unit,
+    onCopyContent: (String) -> Unit,
+    onSaveContent: (String, String, String) -> Unit,
+    onShareContent: (String, String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val report = uiState.yamlReport
+    val settings = uiState.settings
+    val format = settings.exportFormat
+    val isRouterCombo = settings.target == ConfigTarget.ROUTER_MIHOMO_MAGITRICKLE
     val yamlColors = ClashThemeTokens.yamlColors
-    val yamlLines = remember(report.yaml) { report.yaml.lines() }
+    val lines = remember(report.content) { report.content.lines() }
     var searchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val horizontalScroll = rememberScrollState()
 
-    val fileName = if (uiState.settings.outputMode == YamlOutputMode.MOBILE_BS) {
-        "clashflow_mobile_bs.yaml"
-    } else {
-        "clashflow_config.yaml"
+    val baseName = when {
+        isRouterCombo && settings.routerBundlePart == RouterBundlePart.MAGITRICKLE -> "magitrickle_config"
+        isRouterCombo && settings.routerBundlePart == RouterBundlePart.MIHOMO -> "mihomo_router"
+        isRouterCombo -> "clashflow_router_bundle"
+        settings.target == ConfigTarget.ROUTER_MIHOMO -> "clashflow_router_mihomo"
+        settings.target == ConfigTarget.PC_MIHOMO -> "clashflow_pc_mihomo"
+        else -> "clashflow_phone_bs_tspu"
     }
+    val fileName = "$baseName.${format.ext}"
 
     Column(
         modifier = modifier
@@ -86,23 +97,37 @@ fun YamlPreviewScreen(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Mode switcher
+        // Export format toggle: YAML | JSON | TXT
         SingleChoiceSegmentedButtonRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("yaml_mode_segmented")
+                .testTag("export_format_segmented")
         ) {
-            YamlOutputMode.entries.forEachIndexed { index, mode ->
+            ExportFormat.entries.forEachIndexed { index, f ->
                 SegmentedButton(
-                    selected = uiState.settings.outputMode == mode,
-                    onClick = { onModeChange(mode) },
-                    shape = SegmentedButtonDefaults.itemShape(
-                        index = index,
-                        count = YamlOutputMode.entries.size
-                    ),
-                    modifier = Modifier.testTag("yaml_mode_${mode.name.lowercase()}")
+                    selected = format == f,
+                    onClick = { onFormatChange(f) },
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = ExportFormat.entries.size),
+                    modifier = Modifier.testTag("export_format_${f.name.lowercase()}")
                 ) {
-                    Text(mode.titleRu, maxLines = 1)
+                    Text(f.label, maxLines = 1)
+                }
+            }
+        }
+
+        // Router Combo part picker: Mihomo | MagiTrickle | Оба файла
+        if (isRouterCombo) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                RouterBundlePart.entries.forEach { part ->
+                    FilterChip(
+                        selected = settings.routerBundlePart == part,
+                        onClick = { onRouterPartChange(part) },
+                        label = { Text(part.labelRu, maxLines = 1) },
+                        modifier = Modifier.testTag("router_part_${part.name.lowercase()}")
+                    )
                 }
             }
         }
@@ -112,13 +137,13 @@ fun YamlPreviewScreen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            InfoPill("Узлы", report.activeNodeCount.toString(), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
-            InfoPill("БС", report.bsNodeCount.toString(), MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
-            InfoPill("Группы", report.activeSelectorCount.toString(), MaterialTheme.colorScheme.tertiary, Modifier.weight(1f))
-            InfoPill("Правила", report.ruleCount.toString(), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
+            InfoPill("Цель", settings.target.shortTitleRu, MaterialTheme.colorScheme.secondary, Modifier.weight(1.3f))
+            InfoPill("Узлы", report.activeNodeCount.toString(), MaterialTheme.colorScheme.primary, Modifier.weight(0.8f))
+            InfoPill("Группы", report.activeSelectorCount.toString(), MaterialTheme.colorScheme.tertiary, Modifier.weight(0.8f))
+            InfoPill("Строки", report.lineCount.toString(), MaterialTheme.colorScheme.onSurface, Modifier.weight(0.85f))
         }
 
-        // Validation warnings if any
+        // Warnings
         if (report.warnings.isNotEmpty()) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -141,27 +166,21 @@ fun YamlPreviewScreen(
                                 tint = AlertAmber,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Text(
-                                text = warning,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Text(text = warning, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
             }
         }
 
-        // Export action row
+        // Export buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
-                onClick = { onCopyYaml(report.yaml) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("copy_yaml_button"),
+                onClick = { onCopyContent(report.content) },
+                modifier = Modifier.weight(1f).testTag("copy_yaml_button"),
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
             ) {
@@ -171,41 +190,32 @@ fun YamlPreviewScreen(
             }
 
             OutlinedButton(
-                onClick = { onSaveYaml(report.yaml, fileName) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("save_yaml_button"),
+                onClick = { onSaveContent(report.content, fileName, format.mimeType) },
+                modifier = Modifier.weight(1f).testTag("save_yaml_button"),
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
             ) {
                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("Файл .yaml", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                Text("Файл .${format.ext}", maxLines = 1, style = MaterialTheme.typography.labelLarge)
             }
 
             OutlinedButton(
-                onClick = { onShareYaml(report.yaml, fileName) },
+                onClick = { onShareContent(report.content, fileName, format.mimeType) },
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 modifier = Modifier.testTag("share_yaml_button"),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = MaterialTheme.colorScheme.secondary
-                )
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.secondary)
             ) {
-                Icon(
-                    Icons.Rounded.Share,
-                    contentDescription = stringResource(R.string.cd_share_yaml),
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share_yaml), modifier = Modifier.size(18.dp))
             }
         }
 
-        // Optional search bar
         if (searchExpanded) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Поиск по YAML (например, YouTube, БС, reality)") },
+                placeholder = { Text("Поиск по файлу (YouTube, magitrickle, 127.0.0.1...)") },
                 singleLine = true,
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = {
@@ -217,23 +227,18 @@ fun YamlPreviewScreen(
                     }
                 },
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("yaml_search_input")
+                modifier = Modifier.fillMaxWidth().testTag("yaml_search_input")
             )
         }
 
         // Code Preview Container
         Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
+            modifier = Modifier.fillMaxWidth().weight(1f),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Mini editor header bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -252,11 +257,17 @@ fun YamlPreviewScreen(
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        Text(
-                            text = "${report.lineCount} строк",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = format.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                     IconButton(
                         onClick = { searchExpanded = !searchExpanded },
@@ -271,22 +282,17 @@ fun YamlPreviewScreen(
                     }
                 }
 
-                // Highlighted scrollable lines
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .horizontalScroll(horizontalScroll)
-                ) {
+                Box(modifier = Modifier.fillMaxSize().horizontalScroll(horizontalScroll)) {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(vertical = 10.dp, horizontal = 8.dp)
                     ) {
                         val visibleLines = if (searchQuery.isNotBlank()) {
-                            yamlLines.mapIndexedNotNull { idx, line ->
+                            lines.mapIndexedNotNull { idx, line ->
                                 if (line.contains(searchQuery, ignoreCase = true)) idx to line else null
                             }
                         } else {
-                            yamlLines.mapIndexed { idx, line -> idx to line }
+                            lines.mapIndexed { idx, line -> idx to line }
                         }
 
                         if (visibleLines.isEmpty()) {
@@ -313,14 +319,15 @@ fun YamlPreviewScreen(
                                         modifier = Modifier.width(34.dp)
                                     )
                                     Text(
-                                        text = YamlSyntaxHighlighter.highlightLine(
-                                            line = text,
-                                            colors = yamlColors,
-                                            searchQuery = searchQuery
-                                        ),
+                                        text = if (format == ExportFormat.TXT) {
+                                            androidx.compose.ui.text.AnnotatedString(text)
+                                        } else {
+                                            YamlSyntaxHighlighter.highlightLine(text, yamlColors, searchQuery)
+                                        },
                                         fontFamily = JetBrainsMonoFamily,
                                         fontSize = 12.sp,
                                         lineHeight = 17.sp,
+                                        color = yamlColors.plain,
                                         softWrap = false
                                     )
                                 }

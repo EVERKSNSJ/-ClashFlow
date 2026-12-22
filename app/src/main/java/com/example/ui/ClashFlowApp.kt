@@ -26,15 +26,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Hub
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -70,13 +70,13 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.model.AppTab
+import com.example.model.ConfigTarget
 import com.example.model.SelectorScope
-import com.example.model.YamlOutputMode
 import com.example.ui.components.ImportNodesSheet
 import com.example.ui.components.NodeEditDialog
 import com.example.ui.components.SelectorEditSheet
-import com.example.ui.screens.MobileBsScreen
 import com.example.ui.screens.NodesScreen
+import com.example.ui.screens.ProfileHomeScreen
 import com.example.ui.screens.SelectorsScreen
 import com.example.ui.screens.YamlPreviewScreen
 import com.example.ui.theme.ClashThemeTokens
@@ -90,10 +90,10 @@ private data class NavItem(
 )
 
 private val navItems = listOf(
+    NavItem(AppTab.PROFILE, R.string.nav_profile, Icons.Rounded.Home, Icons.Outlined.Home),
     NavItem(AppTab.NODES, R.string.nav_nodes, Icons.Rounded.Dns, Icons.Outlined.Dns),
     NavItem(AppTab.SELECTORS, R.string.nav_selectors, Icons.Rounded.Hub, Icons.Outlined.Hub),
-    NavItem(AppTab.MOBILE_BS, R.string.nav_mobile_bs, Icons.Rounded.Shield, Icons.Outlined.Shield),
-    NavItem(AppTab.YAML, R.string.nav_yaml, Icons.Rounded.Code, Icons.Outlined.Code)
+    NavItem(AppTab.EXPORT, R.string.nav_export, Icons.Rounded.Code, Icons.Outlined.Code)
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -102,14 +102,13 @@ fun ClashFlowApp(
     viewModel: ClashViewModel
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    BackHandler(enabled = uiState.currentTab != AppTab.NODES) {
-        viewModel.selectTab(AppTab.NODES)
+    BackHandler(enabled = uiState.currentTab != AppTab.PROFILE) {
+        viewModel.selectTab(AppTab.PROFILE)
     }
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
-    var pendingSaveYaml by remember { mutableStateOf("") }
+    var pendingSaveContent by remember { mutableStateOf("") }
 
-    // SAF zero-permission OpenDocument launcher for JSON/TXT/SUB imports
     val openFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -128,17 +127,16 @@ fun ClashFlowApp(
         }
     }
 
-    // SAF zero-permission CreateDocument launcher for exporting .yaml
-    val saveYamlLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/x-yaml")
+    val saveFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
-        if (uri != null && pendingSaveYaml.isNotBlank()) {
+        if (uri != null && pendingSaveContent.isNotBlank()) {
             runCatching {
                 context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(pendingSaveYaml.toByteArray(Charsets.UTF_8))
+                    out.write(pendingSaveContent.toByteArray(Charsets.UTF_8))
                 }
             }.onSuccess {
-                viewModel.emitMessage("YAML сохранён на устройство")
+                viewModel.emitMessage("Файл сохранён на устройство")
             }.onFailure {
                 viewModel.emitMessage("Ошибка сохранения файла")
             }
@@ -146,41 +144,35 @@ fun ClashFlowApp(
     }
 
     LaunchedEffect(Unit) {
-        viewModel.messages.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
-        }
+        viewModel.messages.collect { msg -> snackbarHostState.showSnackbar(msg) }
     }
 
     val isDark = ClashThemeTokens.isDark
 
-    val onCopyYaml: (String) -> Unit = { yaml ->
+    val onCopyContent: (String) -> Unit = { text ->
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("ClashFlow YAML", yaml))
-        viewModel.emitMessage("YAML скопирован в буфер обмена")
+        cm?.setPrimaryClip(ClipData.newPlainText("ClashFlow Config", text))
+        viewModel.emitMessage("Конфиг скопирован в буфер обмена")
     }
 
-    val onSaveYaml: (String, String) -> Unit = { yaml, name ->
-        pendingSaveYaml = yaml
-        saveYamlLauncher.launch(name)
+    val onSaveContent: (String, String, String) -> Unit = { text, name, _ ->
+        pendingSaveContent = text
+        saveFileLauncher.launch(name)
     }
 
-    val onShareYaml: (String, String) -> Unit = { yaml, name ->
+    val onShareContent: (String, String, String) -> Unit = { text, name, mime ->
         runCatching {
             val exportDir = File(context.cacheDir, "yaml_exports").apply { mkdirs() }
             val file = File(exportDir, name)
-            file.writeText(yaml, Charsets.UTF_8)
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
+            file.writeText(text, Charsets.UTF_8)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/x-yaml"
+                type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, name)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, "Поделиться YAML"))
+            context.startActivity(Intent.createChooser(intent, "Поделиться $name"))
         }.onFailure {
             viewModel.emitMessage("Не удалось открыть меню отправки")
         }
@@ -207,9 +199,7 @@ fun ClashFlowApp(
                             Image(
                                 painter = painterResource(id = R.drawable.ic_clashflow_fg),
                                 contentDescription = stringResource(R.string.cd_app_logo),
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp))
                             )
                             Text(
                                 text = stringResource(R.string.app_name),
@@ -219,18 +209,16 @@ fun ClashFlowApp(
                         }
                     },
                     title = {
-                        if (uiState.settings.outputMode == YamlOutputMode.MOBILE_BS && uiState.currentTab != AppTab.NODES) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer
-                            ) {
-                                Text(
-                                    text = "БС-режим",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = uiState.settings.target.shortTitleRu,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
                         }
                     },
                     actions = {
@@ -284,8 +272,9 @@ fun ClashFlowApp(
                         )
                     }
                     AppTab.SELECTORS -> {
+                        val scope = if (uiState.settings.target == ConfigTarget.PHONE_MIHOMO) SelectorScope.MOBILE_BS else SelectorScope.BOTH
                         ExtendedFloatingActionButton(
-                            onClick = { viewModel.openNewSelectorCreator(SelectorScope.BOTH) },
+                            onClick = { viewModel.openNewSelectorCreator(scope) },
                             icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
                             text = { Text("Селектор") },
                             containerColor = MaterialTheme.colorScheme.primary,
@@ -297,11 +286,7 @@ fun ClashFlowApp(
                 }
             }
         ) { innerPadding ->
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
+            Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                 if (useRail) {
                     NavigationRail(
                         containerColor = MaterialTheme.colorScheme.surface,
@@ -325,24 +310,33 @@ fun ClashFlowApp(
                     }
                 }
 
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.TopCenter
-                ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .widthIn(max = if (uiState.currentTab == AppTab.YAML) 920.dp else 720.dp)
+                            .widthIn(max = if (uiState.currentTab == AppTab.EXPORT) 940.dp else 720.dp)
                     ) {
                         Crossfade(targetState = uiState.currentTab, label = "tab_crossfade") { tab ->
                             when (tab) {
+                                AppTab.PROFILE -> ProfileHomeScreen(
+                                    uiState = uiState,
+                                    onSelectTarget = viewModel::selectTarget,
+                                    onDismissRouterHint = viewModel::dismissRouterLocalHint,
+                                    onOpenNodes = { viewModel.selectTab(AppTab.NODES) },
+                                    onOpenSelectors = { viewModel.selectTab(AppTab.SELECTORS) },
+                                    onOpenExport = { viewModel.selectTab(AppTab.EXPORT) },
+                                    onUnlockVault = viewModel::unlockVault,
+                                    onLockVault = viewModel::lockVault,
+                                    onProcessHappIncy = viewModel::processHappOrIncyLink,
+                                    onCreateTotp = viewModel::createTotpProfile,
+                                    onDeleteTotp = viewModel::deleteTotpProfile,
+                                    onMessage = viewModel::emitMessage
+                                )
                                 AppTab.NODES -> NodesScreen(
                                     uiState = uiState,
                                     onFilterChange = viewModel::setNodeFilter,
                                     onOpenImport = { viewModel.setImportSheetVisible(true) },
-                                    onPickFile = {
-                                        openFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                                    },
+                                    onPickFile = { openFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                                     onLoadDemo = viewModel::loadDemoNodes,
                                     onToggleSelected = viewModel::toggleNodeSelected,
                                     onToggleBsBypass = viewModel::toggleNodeBsBypass,
@@ -354,23 +348,18 @@ fun ClashFlowApp(
                                     uiState = uiState,
                                     onToggleSelector = viewModel::toggleSelectorEnabled,
                                     onEditSelector = viewModel::openSelectorEditor,
-                                    onOpenMobileBs = viewModel::openMobileBsMode,
-                                    onResetSelectors = viewModel::resetSelectors
-                                )
-                                AppTab.MOBILE_BS -> MobileBsScreen(
-                                    uiState = uiState,
                                     onToggleBsNode = viewModel::toggleNodeBsBypass,
-                                    onEditSelector = viewModel::openSelectorEditor,
-                                    onToggleSelector = viewModel::toggleSelectorEnabled,
                                     onUpdateSettings = viewModel::updateSettings,
-                                    onBuildMobileYaml = { viewModel.selectTab(AppTab.YAML) }
+                                    onResetSelectors = viewModel::resetSelectors,
+                                    onGoExport = { viewModel.selectTab(AppTab.EXPORT) }
                                 )
-                                AppTab.YAML -> YamlPreviewScreen(
+                                AppTab.EXPORT -> YamlPreviewScreen(
                                     uiState = uiState,
-                                    onModeChange = viewModel::setOutputMode,
-                                    onCopyYaml = onCopyYaml,
-                                    onSaveYaml = onSaveYaml,
-                                    onShareYaml = onShareYaml
+                                    onFormatChange = viewModel::setExportFormat,
+                                    onRouterPartChange = viewModel::setRouterBundlePart,
+                                    onCopyContent = onCopyContent,
+                                    onSaveContent = onSaveContent,
+                                    onShareContent = onShareContent
                                 )
                             }
                         }
@@ -380,14 +369,11 @@ fun ClashFlowApp(
         }
     }
 
-    // Modal Sheets & Dialogs
     if (uiState.showImportSheet) {
         ImportNodesSheet(
             onDismiss = { viewModel.setImportSheetVisible(false) },
             onImportText = { viewModel.importRawText(it) },
-            onPickFile = {
-                openFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-            },
+            onPickFile = { openFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
             onLoadDemo = viewModel::loadDemoNodes
         )
     }

@@ -53,6 +53,18 @@ interface SelectorGroupDao {
 }
 
 @Dao
+interface TotpProfileDao {
+    @Query("SELECT * FROM totp_profiles ORDER BY createdAt DESC, id DESC")
+    fun observeAll(): Flow<List<TotpProfileEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(profile: TotpProfileEntity): Long
+
+    @Query("DELETE FROM totp_profiles WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Dao
 interface ProfileSettingsDao {
     @Query("SELECT * FROM profile_settings WHERE id = 1")
     fun observe(): Flow<ProfileSettingsEntity?>

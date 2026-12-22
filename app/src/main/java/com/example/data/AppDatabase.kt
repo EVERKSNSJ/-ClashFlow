@@ -9,14 +9,16 @@ import androidx.room.RoomDatabase
     entities = [
         ProxyNodeEntity::class,
         SelectorGroupEntity::class,
+        TotpProfileEntity::class,
         ProfileSettingsEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun proxyNodeDao(): ProxyNodeDao
     abstract fun selectorGroupDao(): SelectorGroupDao
+    abstract fun totpProfileDao(): TotpProfileDao
     abstract fun profileSettingsDao(): ProfileSettingsDao
 
     companion object {

@@ -1,0 +1,576 @@
+package com.example.ui.components
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.model.TotpProfile
+import com.example.parser.DeepLinkParseOutcome
+import com.example.parser.HappIncyParser
+import com.example.security.TotpGenerator
+import com.example.security.VaultState
+import com.example.ui.theme.AlertAmber
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.VerifiedEmerald
+import kotlinx.coroutines.delay
+
+@Composable
+fun SecretToolsSection(
+    vaultState: VaultState,
+    feedback: String?,
+    lastHappHint: DeepLinkParseOutcome.EncryptedHapp?,
+    isFetching: Boolean,
+    totpProfiles: List<TotpProfile>,
+    onUnlockVault: (String) -> Unit,
+    onLockVault: () -> Unit,
+    onProcessLink: (String, String) -> Unit,
+    onCreateTotp: (String) -> Unit,
+    onDeleteTotp: (TotpProfile) -> Unit,
+    onMessage: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+
+    fun copyText(label: String, text: String, toast: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+        onMessage(toast)
+    }
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            onMessage("Не удалось открыть ссылку")
+        }
+    }
+
+    when {
+        vaultState.isPermanentlyLocked -> {
+            Surface(
+                modifier = modifier.fillMaxWidth().testTag("vault_locked_forever_card"),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Block,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Секретный раздел заблокирован навсегда",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            text = "Превышен лимит из 2 неверных попыток ввода 64-символьного кода.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        !vaultState.isUnlocked -> {
+            var inputCode by remember { mutableStateOf("") }
+            var showCode by remember { mutableStateOf(false) }
+            val trimmed = inputCode.trim().replace(" ", "")
+            val validInputLength = when {
+                vaultState.isTotpConfigured && trimmed.length == 6 && trimmed.all { it.isDigit() } -> true
+                vaultState.isHashConfigured && trimmed.length == 64 -> true
+                !vaultState.isConfigured && (trimmed.length == 6 || trimmed.length == 64) -> true
+                else -> false
+            }
+            val labelText = when {
+                vaultState.isTotpConfigured && vaultState.isHashConfigured ->
+                    "Код Google Authenticator (6 цифр) или 64 символа"
+                vaultState.isTotpConfigured ->
+                    "Код из Google Authenticator (${trimmed.length}/6)"
+                else ->
+                    "Код из Google Authenticator (6) или ключ (64): ${trimmed.length}"
+            }
+
+            Surface(
+                modifier = modifier.fillMaxWidth().testTag("vault_unlock_card"),
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (vaultState.failedAttempts > 0) AlertAmber.copy(alpha = 0.6f)
+                    else MaterialTheme.colorScheme.outline
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = if (vaultState.failedAttempts > 0) AlertAmber else MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Скрытый раздел (Happ / INCY / TOTP)",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (vaultState.remainingAttempts == 1) AlertAmber.copy(alpha = 0.2f)
+                            else MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Text(
+                                text = "Попыток: ${vaultState.remainingAttempts}/2",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (vaultState.remainingAttempts == 1) AlertAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = inputCode,
+                        onValueChange = { if (it.length <= 64) inputCode = it },
+                        modifier = Modifier.fillMaxWidth().testTag("vault_code_input"),
+                        label = { Text(labelText) },
+                        singleLine = true,
+                        visualTransformation = if (showCode) VisualTransformation.None else PasswordVisualTransformation(),
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                        trailingIcon = {
+                            IconButton(onClick = { showCode = !showCode }) {
+                                Icon(
+                                    imageVector = if (showCode) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "Показать или скрыть код"
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    if (!vaultState.isConfigured) {
+                        Text(
+                            text = "Доступ выдаёт только владелец. Чтобы активировать проверку, добавь VAULT_TOTP_SECRET (Google Authenticator) или VAULT_CODE_HASH в Secrets и пересобери APK.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (!feedback.isNullOrBlank()) {
+                        Text(
+                            text = feedback,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (vaultState.remainingAttempts == 1) AlertAmber else MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            onUnlockVault(inputCode)
+                            inputCode = ""
+                        },
+                        enabled = validInputLength,
+                        modifier = Modifier.fillMaxWidth().testTag("vault_unlock_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Открыть раздел")
+                    }
+                }
+            }
+        }
+
+        else -> {
+            // UNLOCKED SECRET TOOLS
+            var linkInput by remember { mutableStateOf("") }
+            var rsaPemInput by remember { mutableStateOf("") }
+            var showPemField by remember { mutableStateOf(false) }
+            var newTotpLabel by remember { mutableStateOf("") }
+
+            // Live 1-second ticker for Google Authenticator TOTP countdown
+            var nowEpochSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    nowEpochSec = System.currentTimeMillis() / 1000L
+                    delay(1000L)
+                }
+            }
+
+            Surface(
+                modifier = modifier.fillMaxWidth().testTag("vault_unlocked_card"),
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, VerifiedEmerald.copy(alpha = 0.5f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Security,
+                                contentDescription = null,
+                                tint = VerifiedEmerald,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Text(
+                                text = "Инструменты доступа",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        TextButton(
+                            onClick = onLockVault,
+                            modifier = Modifier.testTag("vault_relock_button")
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Закрыть")
+                        }
+                    }
+
+                    // === 1. HAPP CRYPT 1-5 & INCY EXTRACTOR ===
+                    Text(
+                        text = "Happ (crypt 1–5) и INCY подписки",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    OutlinedTextField(
+                        value = linkInput,
+                        onValueChange = { linkInput = it },
+                        modifier = Modifier.fillMaxWidth().testTag("happ_incy_input"),
+                        placeholder = {
+                            Text(
+                                "happ://crypt5/... | happ://add/... | incy://add/... | https://...",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily)
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = { showPemField = !showPemField }) {
+                            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (showPemField) "Скрыть RSA ключ" else "RSA PEM ключ (опц.)")
+                        }
+                        Button(
+                            onClick = { onProcessLink(linkInput, rsaPemInput) },
+                            enabled = linkInput.isNotBlank() && !isFetching,
+                            modifier = Modifier.testTag("extract_happ_incy_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            if (isFetching) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("Достать серверы")
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showPemField) {
+                        OutlinedTextField(
+                            value = rsaPemInput,
+                            onValueChange = { rsaPemInput = it },
+                            modifier = Modifier.fillMaxWidth().height(100.dp),
+                            label = { Text("PKCS#8 Private Key PEM для локальной расшифровки") },
+                            textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                    }
+
+                    // Reference helper when crypt1-5 container needs Happ decryptor tool
+                    if (lastHappHint != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, AlertAmber.copy(alpha = 0.45f))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Happ ${lastHappHint.version} • ${lastHappHint.payloadBytes} байт",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = AlertAmber
+                                )
+                                Text(
+                                    text = lastHappHint.hint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_WEB) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Веб-дешифратор", maxLines = 1, fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_GITHUB) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("GitHub", maxLines = 1, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_WEB) }) {
+                                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("happ-decryptor web", style = MaterialTheme.typography.bodySmall)
+                            }
+                            TextButton(onClick = { openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_GITHUB) }) {
+                                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("GitHub LeeeeT", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // === 2. INTERNAL TOTP GENERATOR (GOOGLE AUTHENTICATOR) ===
+                    Text(
+                        text = "Генератор кодов (Google Authenticator / TOTP)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = "Создайте ключ для себя или другого пользователя, добавьте в Google Authenticator и сверяйте 6-значные коды.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newTotpLabel,
+                            onValueChange = { newTotpLabel = it },
+                            placeholder = { Text("Метка (например: Друг / ПК)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("totp_label_input"),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        Button(
+                            onClick = {
+                                onCreateTotp(newTotpLabel)
+                                newTotpLabel = ""
+                            },
+                            modifier = Modifier.height(52.dp).testTag("create_totp_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Создать ключ TOTP")
+                        }
+                    }
+
+                    val secondsLeft = TotpGenerator.secondsRemaining(nowEpochSec)
+                    val progress = secondsLeft / 30f
+
+                    totpProfiles.forEach { profile ->
+                        val code = remember(profile.base32Secret, nowEpochSec / 30L) {
+                            TotpGenerator.generateCode(profile.base32Secret, nowEpochSec)
+                        }
+                        val formattedCode = "${code.take(3)} ${code.drop(3)}"
+                        val otpAuthUri = TotpGenerator.buildOtpAuthUri(profile.label, profile.base32Secret, profile.issuer)
+
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = profile.label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = formattedCode,
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 26.sp,
+                                            letterSpacing = 2.sp,
+                                            color = VerifiedEmerald
+                                        )
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "${secondsLeft}с",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (secondsLeft <= 5) AlertAmber else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        IconButton(onClick = { copyText("TOTP", code, "Код $formattedCode скопирован") }) {
+                                            Icon(Icons.Rounded.ContentCopy, contentDescription = "Скопировать код", modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(onClick = { onDeleteTotp(profile) }) {
+                                            Icon(
+                                                Icons.Rounded.Delete,
+                                                contentDescription = "Удалить ключ",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp)),
+                                    color = if (secondsLeft <= 5) AlertAmber else VerifiedEmerald,
+                                    trackColor = MaterialTheme.colorScheme.surfaceContainer
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { copyText("Base32 Key", profile.base32Secret, "Ключ Base32 скопирован для Google Authenticator") },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Ключ Base32", maxLines = 1, fontSize = 12.sp)
+                                    }
+                                    Button(
+                                        onClick = { openExternalUrl(otpAuthUri) },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.secondary,
+                                            contentColor = MaterialTheme.colorScheme.onSecondary
+                                        )
+                                    ) {
+                                        Text("В Authenticator", maxLines = 1, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -6,14 +6,23 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AppDatabase
 import com.example.data.ClashRepository
 import com.example.model.AppTab
+import com.example.model.ConfigTarget
+import com.example.model.ExportFormat
 import com.example.model.ProfileSettings
 import com.example.model.ProxyNode
 import com.example.model.ProxyProtocol
+import com.example.model.RouterBundlePart
 import com.example.model.SelectorGroup
 import com.example.model.SelectorScope
-import com.example.model.YamlOutputMode
+import com.example.model.TotpProfile
 import com.example.model.YamlValidationReport
+import com.example.parser.DeepLinkParseOutcome
+import com.example.parser.HappIncyParser
 import com.example.parser.YamlGenerator
+import com.example.security.SecretVaultManager
+import com.example.security.TotpGenerator
+import com.example.security.UnlockResult
+import com.example.security.VaultState
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,13 +43,18 @@ enum class NodeFilter(val labelRu: String) {
 }
 
 data class ClashUiState(
-    val currentTab: AppTab = AppTab.NODES,
+    val currentTab: AppTab = AppTab.PROFILE,
     val nodes: List<ProxyNode> = emptyList(),
     val filteredNodes: List<ProxyNode> = emptyList(),
     val selectors: List<SelectorGroup> = emptyList(),
+    val totpProfiles: List<TotpProfile> = emptyList(),
     val settings: ProfileSettings = ProfileSettings(),
     val nodeFilter: NodeFilter = NodeFilter.ALL,
     val yamlReport: YamlValidationReport = YamlGenerator.generate(emptyList(), emptyList(), ProfileSettings()),
+    val vaultState: VaultState = VaultState(),
+    val vaultFeedback: String? = null,
+    val lastHappEncryptedHint: DeepLinkParseOutcome.EncryptedHapp? = null,
+    val isFetchingLink: Boolean = false,
     val showImportSheet: Boolean = false,
     val editingNode: ProxyNode? = null,
     val editingSelector: SelectorGroup? = null,
@@ -50,12 +64,14 @@ data class ClashUiState(
 class ClashViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository: ClashRepository
+    private val vaultManager = SecretVaultManager(application)
 
     init {
         val db = AppDatabase.getInstance(application)
         repository = ClashRepository(
             nodeDao = db.proxyNodeDao(),
             selectorDao = db.selectorGroupDao(),
+            totpDao = db.totpProfileDao(),
             settingsDao = db.profileSettingsDao()
         )
         viewModelScope.launch {
@@ -63,50 +79,70 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private val _currentTab = MutableStateFlow(AppTab.NODES)
+    private val _currentTab = MutableStateFlow(AppTab.PROFILE)
     private val _nodeFilter = MutableStateFlow(NodeFilter.ALL)
     private val _showImportSheet = MutableStateFlow(false)
     private val _editingNode = MutableStateFlow<ProxyNode?>(null)
     private val _editingSelector = MutableStateFlow<SelectorGroup?>(null)
     private val _isCreatingSelector = MutableStateFlow(false)
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val _vaultUnlocked = MutableStateFlow(false)
+    private val _vaultState = MutableStateFlow(vaultManager.readState(false))
+    private val _vaultFeedback = MutableStateFlow<String?>(null)
+    private val _lastHappHint = MutableStateFlow<DeepLinkParseOutcome.EncryptedHapp?>(null)
+    private val _isFetchingLink = MutableStateFlow(false)
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     val uiState: StateFlow<ClashUiState> = combine(
-        repository.nodes,
-        repository.selectors,
-        repository.settings,
+        combine(repository.nodes, repository.selectors, repository.totpProfiles, repository.settings) { n, s, t, st ->
+            DataBundle(n, s, t, st)
+        },
         combine(_currentTab, _nodeFilter, _showImportSheet, _editingNode, _editingSelector) { tab, filter, importOpen, editNode, editSel ->
             LocalUiFlags(tab, filter, importOpen, editNode, editSel)
         },
-        _isCreatingSelector.asStateFlow()
-    ) { nodes, selectors, settings, flags, creatingSel ->
-        val filtered = when (flags.filter) {
-            NodeFilter.ALL -> nodes
-            NodeFilter.VLESS -> nodes.filter { it.protocol == ProxyProtocol.VLESS }
-            NodeFilter.HY2 -> nodes.filter { it.protocol == ProxyProtocol.HY2 }
-            NodeFilter.TROJAN -> nodes.filter { it.protocol == ProxyProtocol.TROJAN }
-            NodeFilter.BS -> nodes.filter { it.isBsBypass }
+        combine(_vaultState, _vaultFeedback, _lastHappHint, _isFetchingLink, _isCreatingSelector) { vs, vf, hint, fetching, creatingSel ->
+            VaultUiFlags(vs, vf, hint, fetching, creatingSel)
         }
-        val report = YamlGenerator.generate(nodes, selectors, settings)
+    ) { data, flags, vaultFlags ->
+        val filtered = when (flags.filter) {
+            NodeFilter.ALL -> data.nodes
+            NodeFilter.VLESS -> data.nodes.filter { it.protocol == ProxyProtocol.VLESS }
+            NodeFilter.HY2 -> data.nodes.filter { it.protocol == ProxyProtocol.HY2 }
+            NodeFilter.TROJAN -> data.nodes.filter { it.protocol == ProxyProtocol.TROJAN }
+            NodeFilter.BS -> data.nodes.filter { it.isBsBypass }
+        }
+        val report = YamlGenerator.generate(data.nodes, data.selectors, data.settings)
         ClashUiState(
             currentTab = flags.tab,
-            nodes = nodes,
+            nodes = data.nodes,
             filteredNodes = filtered,
-            selectors = selectors,
-            settings = settings,
+            selectors = data.selectors,
+            totpProfiles = data.totpProfiles,
+            settings = data.settings,
             nodeFilter = flags.filter,
             yamlReport = report,
+            vaultState = vaultFlags.vaultState,
+            vaultFeedback = vaultFlags.feedback,
+            lastHappEncryptedHint = vaultFlags.happHint,
+            isFetchingLink = vaultFlags.isFetching,
             showImportSheet = flags.showImportSheet,
             editingNode = flags.editingNode,
             editingSelector = flags.editingSelector,
-            isCreatingSelector = creatingSel
+            isCreatingSelector = vaultFlags.creatingSelector
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = ClashUiState()
+        initialValue = ClashUiState(vaultState = vaultManager.readState(false))
+    )
+
+    private data class DataBundle(
+        val nodes: List<ProxyNode>,
+        val selectors: List<SelectorGroup>,
+        val totpProfiles: List<TotpProfile>,
+        val settings: ProfileSettings
     )
 
     private data class LocalUiFlags(
@@ -117,23 +153,63 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         val editingSelector: SelectorGroup?
     )
 
+    private data class VaultUiFlags(
+        val vaultState: VaultState,
+        val feedback: String?,
+        val happHint: DeepLinkParseOutcome.EncryptedHapp?,
+        val isFetching: Boolean,
+        val creatingSelector: Boolean
+    )
+
     fun selectTab(tab: AppTab) {
         _currentTab.value = tab
     }
 
-    fun openMobileBsMode() {
-        _currentTab.value = AppTab.MOBILE_BS
+    fun selectTarget(target: ConfigTarget) {
         viewModelScope.launch {
             val current = uiState.value.settings
-            if (current.outputMode != YamlOutputMode.MOBILE_BS) {
-                repository.saveSettings(current.copy(outputMode = YamlOutputMode.MOBILE_BS))
+            val updated = when (target) {
+                ConfigTarget.ROUTER_MIHOMO_MAGITRICKLE -> current.copy(
+                    target = target,
+                    useLocalSubscriptionProvider = true,
+                    enableTun = false
+                )
+                ConfigTarget.ROUTER_MIHOMO -> current.copy(
+                    target = target,
+                    enableTun = true
+                )
+                ConfigTarget.PC_MIHOMO -> current.copy(
+                    target = target,
+                    allowLan = false,
+                    enableTun = true
+                )
+                ConfigTarget.PHONE_MIHOMO -> current.copy(
+                    target = target,
+                    enableTun = true,
+                    enableDns = true,
+                    enableSniffer = true
+                )
             }
+            repository.saveSettings(updated)
+            _messages.emit("Выбран профиль: ${target.shortTitleRu}")
         }
     }
 
-    fun setOutputMode(mode: YamlOutputMode) {
+    fun setExportFormat(format: ExportFormat) {
         viewModelScope.launch {
-            repository.saveSettings(uiState.value.settings.copy(outputMode = mode))
+            repository.saveSettings(uiState.value.settings.copy(exportFormat = format))
+        }
+    }
+
+    fun setRouterBundlePart(part: RouterBundlePart) {
+        viewModelScope.launch {
+            repository.saveSettings(uiState.value.settings.copy(routerBundlePart = part))
+        }
+    }
+
+    fun dismissRouterLocalHint() {
+        viewModelScope.launch {
+            repository.saveSettings(uiState.value.settings.copy(hideRouterLocalHint = true))
         }
     }
 
@@ -175,21 +251,15 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleNodeSelected(node: ProxyNode) {
-        viewModelScope.launch {
-            repository.updateNode(node.copy(isSelected = !node.isSelected))
-        }
+        viewModelScope.launch { repository.updateNode(node.copy(isSelected = !node.isSelected)) }
     }
 
     fun toggleNodeBsBypass(node: ProxyNode) {
-        viewModelScope.launch {
-            repository.updateNode(node.copy(isBsBypass = !node.isBsBypass))
-        }
+        viewModelScope.launch { repository.updateNode(node.copy(isBsBypass = !node.isBsBypass)) }
     }
 
     fun setAllNodesSelected(selected: Boolean) {
-        viewModelScope.launch {
-            repository.setAllNodesSelected(selected)
-        }
+        viewModelScope.launch { repository.setAllNodesSelected(selected) }
     }
 
     fun openNodeEditor(node: ProxyNode?) {
@@ -220,9 +290,7 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleSelectorEnabled(group: SelectorGroup) {
-        viewModelScope.launch {
-            repository.saveSelector(group.copy(isEnabled = !group.isEnabled))
-        }
+        viewModelScope.launch { repository.saveSelector(group.copy(isEnabled = !group.isEnabled)) }
     }
 
     fun openSelectorEditor(group: SelectorGroup?) {
@@ -280,9 +348,98 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun emitMessage(text: String) {
-        viewModelScope.launch {
-            _messages.emit(text)
+    // === Owner-Only Secret Vault (Google Authenticator TOTP &/or 64-char code) ===
+    fun unlockVault(inputCode: String) {
+        when (val res = vaultManager.verifyAndUnlock(inputCode)) {
+            UnlockResult.Success -> {
+                _vaultUnlocked.value = true
+                _vaultState.value = vaultManager.readState(true)
+                _vaultFeedback.value = null
+                viewModelScope.launch { _messages.emit("Скрытый раздел разблокирован") }
+            }
+            is UnlockResult.WrongLength -> {
+                _vaultFeedback.value = "Введено ${res.actual}. Нужно: ${res.expectedHint} (попытка не списана)"
+            }
+            is UnlockResult.WrongCode -> {
+                _vaultState.value = vaultManager.readState(false)
+                _vaultFeedback.value = "Неверный код! Осталось попыток: ${res.remainingAttempts} до блокировки навсегда"
+            }
+            UnlockResult.PermanentlyLocked -> {
+                _vaultUnlocked.value = false
+                _vaultState.value = vaultManager.readState(false)
+                _vaultFeedback.value = "Доступ заблокирован навсегда после 2 неверных попыток"
+            }
+            UnlockResult.NotConfigured -> {
+                _vaultState.value = vaultManager.readState(false)
+                _vaultFeedback.value = "Добавь VAULT_TOTP_SECRET или VAULT_CODE_HASH в Secrets и пересобери APK"
+            }
         }
+    }
+
+    fun lockVault() {
+        _vaultUnlocked.value = false
+        _vaultState.value = vaultManager.readState(false)
+        _lastHappHint.value = null
+    }
+
+    // === Happ crypt1-5 & INCY Link Processor ===
+    fun processHappOrIncyLink(rawInput: String, rsaPrivateKeyPem: String = "") {
+        _lastHappHint.value = null
+        when (val outcome = HappIncyParser.parseLink(rawInput, rsaPrivateKeyPem)) {
+            is DeepLinkParseOutcome.DirectContent -> {
+                importRawText(outcome.payload, closeSheet = false)
+            }
+            is DeepLinkParseOutcome.SubscriptionUrl -> {
+                fetchAndImportSubscription(outcome.label, outcome.url)
+            }
+            is DeepLinkParseOutcome.EncryptedHapp -> {
+                _lastHappHint.value = outcome
+                viewModelScope.launch {
+                    _messages.emit("Обнаружен Happ ${outcome.version} (${outcome.payloadBytes} байт). Нужен ключ или web-decryptor.")
+                }
+            }
+            is DeepLinkParseOutcome.Error -> {
+                viewModelScope.launch { _messages.emit(outcome.message) }
+            }
+        }
+    }
+
+    private fun fetchAndImportSubscription(label: String, url: String) {
+        viewModelScope.launch {
+            _isFetchingLink.value = true
+            val res = HappIncyParser.fetchSubscription(url)
+            _isFetchingLink.value = false
+            res.onSuccess { body ->
+                val parsed = repository.importRawText(body)
+                if (parsed.nodes.isNotEmpty()) {
+                    _messages.emit("$label: загружено узлов — ${parsed.nodes.size}")
+                } else {
+                    _messages.emit("$label загружена, но совместимые узлы не найдены")
+                }
+            }.onFailure { err ->
+                _messages.emit("Ошибка загрузки $label: ${err.message ?: "нет связи"}")
+            }
+        }
+    }
+
+    // === Internal TOTP Generator (Google Authenticator compatible) ===
+    fun createTotpProfile(label: String) {
+        viewModelScope.launch {
+            val cleanLabel = label.trim().ifBlank { "Пользователь ${uiState.value.totpProfiles.size + 1}" }
+            val secret = TotpGenerator.generateBase32Secret(20)
+            repository.addTotpProfile(TotpProfile(label = cleanLabel, base32Secret = secret))
+            _messages.emit("Создан TOTP-ключ «$cleanLabel»")
+        }
+    }
+
+    fun deleteTotpProfile(profile: TotpProfile) {
+        viewModelScope.launch {
+            repository.deleteTotpProfile(profile.id)
+            _messages.emit("TOTP-ключ удалён")
+        }
+    }
+
+    fun emitMessage(text: String) {
+        viewModelScope.launch { _messages.emit(text) }
     }
 }

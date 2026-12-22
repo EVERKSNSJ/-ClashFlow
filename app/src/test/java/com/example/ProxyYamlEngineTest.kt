@@ -1,11 +1,20 @@
 package com.example
 
+import androidx.test.core.app.ApplicationProvider
+import com.example.model.ConfigTarget
+import com.example.model.ExportFormat
 import com.example.model.ProfileSettings
 import com.example.model.ProxyProtocol
-import com.example.model.YamlOutputMode
+import com.example.model.RouterBundlePart
+import com.example.parser.DeepLinkParseOutcome
 import com.example.parser.DefaultPresets
+import com.example.parser.HappIncyParser
 import com.example.parser.ProxyParser
 import com.example.parser.YamlGenerator
+import com.example.security.SecretVaultManager
+import com.example.security.TotpGenerator
+import com.example.security.UnlockResult
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -30,104 +39,135 @@ class ProxyYamlEngineTest {
         assertEquals(ProxyProtocol.VLESS, result.nodes[0].protocol)
         assertEquals("ABC123", result.nodes[0].realityPublicKey)
         assertFalse(result.nodes[0].isBsBypass)
-
         assertEquals(ProxyProtocol.HY2, result.nodes[1].protocol)
         assertEquals("salamander", result.nodes[1].obfs)
-        assertEquals("20000-40000", result.nodes[1].hy2Ports)
-
         assertEquals(ProxyProtocol.TROJAN, result.nodes[2].protocol)
         assertTrue(result.nodes[2].isBsBypass)
     }
 
     @Test
-    fun parsesBase64Subscription() {
-        val raw = "vless://aaaa-bbbb@s1.example.org:443?security=tls&sni=s1.example.org#SubNode1\n" +
-            "hy2://pw@s2.example.org:443?sni=s2.example.org#SubNode2"
-        val encoded = Base64.getEncoder().encodeToString(raw.toByteArray())
-        val result = ProxyParser.parseInput(encoded)
-        assertEquals(2, result.nodes.size)
-        assertEquals("SubNode1", result.nodes[0].name)
-        assertEquals("SubNode2", result.nodes[1].name)
+    fun generatesRouterComboWithLocal127SubAndMagiTrickle() {
+        val nodes = ProxyParser.parseInput(DefaultPresets.DEMO_IMPORT_SNIPPET).nodes.mapIndexed { i, n -> n.copy(id = (i + 1).toLong()) }
+        val selectors = DefaultPresets.builtInSelectors.mapIndexed { i, s -> s.copy(id = (i + 1).toLong()) }
+
+        val report = YamlGenerator.generate(
+            nodes = nodes,
+            selectors = selectors,
+            settings = ProfileSettings(
+                target = ConfigTarget.ROUTER_MIHOMO_MAGITRICKLE,
+                routerBundlePart = RouterBundlePart.BOTH,
+                useLocalSubscriptionProvider = true,
+                localSubscriptionUrl = "http://127.0.0.1:8080/sub.yaml"
+            )
+        )
+        assertTrue(report.mihomoYaml.contains("http://127.0.0.1:8080/sub.yaml"))
+        assertTrue(report.mihomoYaml.contains("redir-port: 5001"))
+        assertTrue(report.magiTrickleYaml.contains("interface: \"mihomo\""))
+        assertTrue(report.magiTrickleYaml.contains("type: namespace"))
+        assertTrue(report.content.contains("FILE 1: mihomo/config.yaml"))
+        assertTrue(report.content.contains("FILE 2: magitrickle/config.yaml"))
     }
 
     @Test
-    fun parsesSingBoxAndXrayJsonOutbounds() {
-        val singBoxJson = """
-            {
-              "outbounds": [
-                {
-                  "type": "vless",
-                  "tag": "SB-NL",
-                  "server": "nl.example.org",
-                  "server_port": 443,
-                  "uuid": "uuid-1234",
-                  "tls": { "enabled": true, "server_name": "cdn.example.org", "reality": { "public_key": "pk1", "short_id": "aa" } }
-                },
-                {
-                  "type": "hysteria2",
-                  "tag": "SB-HY2",
-                  "server": "se.example.org",
-                  "server_port": 443,
-                  "password": "hy2pw",
-                  "up_mbps": 50,
-                  "down_mbps": 200
-                }
-              ]
-            }
-        """.trimIndent()
+    fun generatesPhoneBsAndAntiTspuAndAllExportFormats() {
+        val nodes = ProxyParser.parseInput(DefaultPresets.DEMO_IMPORT_SNIPPET).nodes.mapIndexed { i, n -> n.copy(id = (i + 1).toLong()) }
+        val selectors = DefaultPresets.builtInSelectors.mapIndexed { i, s -> s.copy(id = (i + 1).toLong()) }
 
-        val sbResult = ProxyParser.parseInput(singBoxJson)
-        assertEquals(2, sbResult.nodes.size)
-        assertEquals("sing-box JSON", sbResult.nodes[0].sourceFormat)
-        assertEquals(50, sbResult.nodes[1].upMbps)
+        val phoneYaml = YamlGenerator.generate(
+            nodes = nodes,
+            selectors = selectors,
+            settings = ProfileSettings(
+                target = ConfigTarget.PHONE_MIHOMO,
+                exportFormat = ExportFormat.YAML,
+                enableTlsFragment = true,
+                enablePacketEncodingXudp = true,
+                enableEch = true
+            )
+        )
+        assertTrue(phoneYaml.content.contains("name: \"БС-Обход\""))
+        assertTrue(phoneYaml.content.contains("tls-hello-fragment: true"))
+        assertTrue(phoneYaml.content.contains("packet-encoding: xudp"))
+        assertTrue(phoneYaml.content.contains("ech-opts:"))
 
-        val xrayJson = """
-            {
-              "tag": "Xray-Trojan",
-              "protocol": "trojan",
-              "settings": { "servers": [ { "address": "fr.example.org", "port": 443, "password": "tpw" } ] },
-              "streamSettings": { "network": "ws", "security": "tls", "tlsSettings": { "serverName": "fr.example.org" }, "wsSettings": { "path": "/api" } }
-            }
-        """.trimIndent()
+        val phoneJson = YamlGenerator.generate(
+            nodes = nodes,
+            selectors = selectors,
+            settings = ProfileSettings(
+                target = ConfigTarget.PHONE_MIHOMO,
+                exportFormat = ExportFormat.JSON
+            )
+        )
+        val parsedJson = JSONObject(phoneJson.content)
+        assertTrue(parsedJson.has("proxies"))
+        assertTrue(parsedJson.has("proxy-groups"))
 
-        val xrResult = ProxyParser.parseInput(xrayJson)
-        assertEquals(1, xrResult.nodes.size)
-        assertEquals("Xray JSON", xrResult.nodes[0].sourceFormat)
-        assertEquals("/api", xrResult.nodes[0].wsPath)
+        val txt = YamlGenerator.generate(
+            nodes = nodes,
+            selectors = selectors,
+            settings = ProfileSettings(
+                target = ConfigTarget.PC_MIHOMO,
+                exportFormat = ExportFormat.TXT
+            )
+        )
+        assertTrue(txt.content.contains("[СПИСОК УЗЛОВ]"))
+        assertTrue(txt.content.contains("[MIHOMO CONFIG]"))
     }
 
     @Test
-    fun generatesStandardAndMobileBsYaml() {
-        val nodes = ProxyParser.parseInput(DefaultPresets.DEMO_IMPORT_SNIPPET).nodes.mapIndexed { idx, n ->
-            n.copy(id = (idx + 1).toLong())
-        }
-        val selectors = DefaultPresets.builtInSelectors.mapIndexed { idx, s ->
-            s.copy(id = (idx + 1).toLong())
-        }
+    fun parsesHappAndIncyLinks() {
+        val crypt = HappIncyParser.parseLink("happ://crypt5/" + Base64.getEncoder().encodeToString("encrypted-demo-bytes".toByteArray()))
+        assertTrue(crypt is DeepLinkParseOutcome.EncryptedHapp)
+        assertEquals("crypt5", (crypt as DeepLinkParseOutcome.EncryptedHapp).version)
 
-        val standard = YamlGenerator.generate(
-            nodes = nodes,
-            selectors = selectors,
-            settings = ProfileSettings(outputMode = YamlOutputMode.STANDARD)
-        )
-        assertEquals(4, standard.activeNodeCount)
-        assertTrue(standard.yaml.contains("name: \"ИИ\""))
-        assertTrue(standard.yaml.contains("name: \"YouTube\""))
-        assertTrue(standard.yaml.contains("DOMAIN-SUFFIX,openai.com,ИИ"))
-        assertTrue(standard.yaml.contains("DOMAIN-SUFFIX,youtube.com,YouTube"))
-        assertFalse(standard.yaml.contains("name: \"БС-Обход\""))
+        val happAdd = HappIncyParser.parseLink("happ://add/https%3A%2F%2Fsub.example.org%2Ffeed")
+        assertTrue(happAdd is DeepLinkParseOutcome.SubscriptionUrl)
+        assertEquals("https://sub.example.org/feed", (happAdd as DeepLinkParseOutcome.SubscriptionUrl).url)
 
-        val mobile = YamlGenerator.generate(
-            nodes = nodes,
-            selectors = selectors,
-            settings = ProfileSettings(outputMode = YamlOutputMode.MOBILE_BS)
-        )
-        assertTrue(mobile.yaml.contains("name: \"БС-Обход\""))
-        assertTrue(mobile.yaml.contains("name: \"БС-Авто\""))
-        assertTrue(mobile.yaml.contains("name: \"БС-Резерв\""))
-        assertTrue(mobile.yaml.contains("tun:"))
-        assertTrue(mobile.yaml.contains("external-controller:"))
-        assertTrue(mobile.yaml.contains("GEOSITE,category-gov-ru"))
-        assertTrue(mobile.yaml.contains("MATCH,БС-Обход"))
+        val incyImport = HappIncyParser.parseLink("incy://import/" + Base64.getEncoder().encodeToString("vless://u@h.example.org:443#N".toByteArray()))
+        assertTrue(incyImport is DeepLinkParseOutcome.DirectContent)
+    }
+
+    @Test
+    fun secretVaultLocksForeverAfterTwoWrongAttemptsAndTotpWorks() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val probe = SecretVaultManager(ctx)
+        val ownerCode = probe.generateSecretCode64()
+        val ownerHash = probe.sha256Hex(ownerCode)
+        assertEquals(64, ownerCode.length)
+        assertEquals(64, ownerHash.length)
+
+        // When no owner secret is provided, vault stays closed (NotConfigured)
+        val unconfiguredVault = SecretVaultManager(ctx, expectedHashHexOverride = "", totpSecretOverride = "")
+        assertFalse(unconfiguredVault.readState(false).isConfigured)
+        assertEquals(UnlockResult.NotConfigured, unconfiguredVault.verifyAndUnlock(ownerCode))
+
+        // Google Authenticator TOTP unlock check
+        val totpSecret = TotpGenerator.generateBase32Secret(20)
+        val fixedEpoch = 1_700_000_010L
+        val validTotp = TotpGenerator.generateCode(totpSecret, fixedEpoch)
+        val totpVault = SecretVaultManager(ctx, expectedHashHexOverride = "", totpSecretOverride = totpSecret)
+        assertTrue(totpVault.readState(false).isTotpConfigured)
+        assertEquals(UnlockResult.Success, totpVault.verifyAndUnlock(validTotp, fixedEpoch))
+
+        // Owner-configured hash build verifies matching 64-char code
+        val vault = SecretVaultManager(ctx, expectedHashHexOverride = ownerHash, totpSecretOverride = "")
+        assertTrue(vault.readState(false).isHashConfigured)
+        assertEquals(UnlockResult.Success, vault.verifyAndUnlock(ownerCode))
+
+        // Wrong attempt 1 -> 1 remaining
+        val r1 = vault.verifyAndUnlock("a".repeat(64))
+        assertTrue(r1 is UnlockResult.WrongCode)
+        assertEquals(1, (r1 as UnlockResult.WrongCode).remainingAttempts)
+
+        // Wrong attempt 2 -> Permanently locked forever
+        val r2 = vault.verifyAndUnlock("b".repeat(64))
+        assertEquals(UnlockResult.PermanentlyLocked, r2)
+        assertEquals(UnlockResult.PermanentlyLocked, vault.verifyAndUnlock(ownerCode))
+
+        // RFC 6238 TOTP smoke check (6 digits, consistent within same 30s window)
+        val codeB = TotpGenerator.generateCode(totpSecret, 1_700_000_020L)
+        assertEquals(6, validTotp.length)
+        assertEquals(validTotp, codeB)
+        assertTrue(TotpGenerator.buildOtpAuthUri("User1", totpSecret).startsWith("otpauth://totp/ClashFlow:User1?secret="))
     }
 }

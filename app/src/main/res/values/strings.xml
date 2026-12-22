@@ -1,9 +1,11 @@
 <resources>
     <string name="app_name">ClashFlow</string>
+    <string name="nav_profile">Профиль</string>
     <string name="nav_nodes">Узлы</string>
     <string name="nav_selectors">Селекторы</string>
     <string name="nav_mobile_bs">БС-режим</string>
     <string name="nav_yaml">YAML</string>
+    <string name="nav_export">Экспорт</string>
     <string name="action_paste_import">Импорт</string>
     <string name="action_add_node">Добавить узлы</string>
     <string name="action_import_file">Из файла</string>
