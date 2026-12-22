@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.ConfigTarget
 import com.example.model.TotpProfile
+import com.example.parser.SubscriptionUserAgent
 import com.example.ui.ClashUiState
 import com.example.ui.components.AppUpdateCard
 import com.example.ui.components.SecretToolsSection
@@ -68,7 +69,7 @@ fun ProfileHomeScreen(
     onOpenExport: () -> Unit,
     onUnlockVault: (String) -> Unit,
     onLockVault: () -> Unit,
-    onProcessHappIncy: (String, String) -> Unit,
+    onProcessHappIncy: (String, String, SubscriptionUserAgent) -> Unit,
     onCreateTotp: (String) -> Unit,
     onDeleteTotp: (TotpProfile) -> Unit,
     onCheckUpdates: () -> Unit,

@@ -18,6 +18,7 @@ import com.example.model.TotpProfile
 import com.example.model.YamlValidationReport
 import com.example.parser.DeepLinkParseOutcome
 import com.example.parser.HappIncyParser
+import com.example.parser.SubscriptionUserAgent
 import com.example.parser.YamlGenerator
 import com.example.security.SecretVaultManager
 import com.example.security.TotpGenerator
@@ -393,19 +394,36 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // === Happ crypt1-5 & INCY Link Processor ===
-    fun processHappOrIncyLink(rawInput: String, rsaPrivateKeyPem: String = "") {
+    private val anonHwid: String by lazy {
+        val prefs = application.getSharedPreferences("clashflow_net_prefs", android.content.Context.MODE_PRIVATE)
+        prefs.getString("anon_hwid", null)?.takeIf { it.isNotBlank() } ?: run {
+            val bytes = ByteArray(8)
+            java.security.SecureRandom().nextBytes(bytes)
+            val generated = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString("anon_hwid", generated).apply()
+            generated
+        }
+    }
+
+    fun processHappOrIncyLink(
+        rawInput: String,
+        rsaPrivateKeyPem: String = "",
+        userAgent: SubscriptionUserAgent = SubscriptionUserAgent.AUTO
+    ) {
         _lastHappHint.value = null
-        when (val outcome = HappIncyParser.parseLink(rawInput, rsaPrivateKeyPem)) {
+        when (val outcome = HappIncyParser.parseLink(rawInput, rsaPrivateKeyPem, userAgent)) {
             is DeepLinkParseOutcome.DirectContent -> {
                 importRawText(outcome.payload, closeSheet = false)
             }
             is DeepLinkParseOutcome.SubscriptionUrl -> {
-                fetchAndImportSubscription(outcome.label, outcome.url)
+                val effectiveUa = if (userAgent == SubscriptionUserAgent.AUTO) outcome.suggestedUserAgent else userAgent
+                fetchAndImportSubscription(outcome.label, outcome.url, effectiveUa, rsaPrivateKeyPem)
             }
             is DeepLinkParseOutcome.EncryptedHapp -> {
                 _lastHappHint.value = outcome
                 viewModelScope.launch {
-                    _messages.emit("Обнаружен Happ ${outcome.version} (${outcome.payloadBytes} байт). Нужен ключ или web-decryptor.")
+                    val marker = if (outcome.markerSuffix.isNotEmpty()) ", =${outcome.markerSuffix}" else ""
+                    _messages.emit("Обнаружен ${outcome.source} ${outcome.version} (${outcome.payloadBytes} байт$marker). Нужен ключ или web-decryptor.")
                 }
             }
             is DeepLinkParseOutcome.Error -> {
@@ -414,20 +432,34 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun fetchAndImportSubscription(label: String, url: String) {
+    private fun fetchAndImportSubscription(
+        label: String,
+        url: String,
+        userAgent: SubscriptionUserAgent,
+        rsaPrivateKeyPem: String
+    ) {
         viewModelScope.launch {
             _isFetchingLink.value = true
-            val res = HappIncyParser.fetchSubscription(url)
+            val res = HappIncyParser.fetchSubscription(
+                urlString = url,
+                preferredUserAgent = userAgent,
+                deviceHwid = anonHwid
+            )
             _isFetchingLink.value = false
-            res.onSuccess { body ->
+            res.onSuccess { fetch ->
+                val body = fetch.body
+                if (body.startsWith("happ://", ignoreCase = true) || body.startsWith("incy://", ignoreCase = true)) {
+                    processHappOrIncyLink(body, rsaPrivateKeyPem, userAgent)
+                    return@onSuccess
+                }
                 val parsed = repository.importRawText(body)
                 if (parsed.nodes.isNotEmpty()) {
-                    _messages.emit("$label: загружено узлов — ${parsed.nodes.size}")
+                    _messages.emit("$label: узлов ${parsed.nodes.size} (UA: ${fetch.usedUserAgent})")
                 } else {
-                    _messages.emit("$label загружена, но совместимые узлы не найдены")
+                    _messages.emit("$label загружена (UA: ${fetch.usedUserAgent}), но совместимые узлы не найдены")
                 }
             }.onFailure { err ->
-                _messages.emit("Ошибка загрузки $label: ${err.message ?: "нет связи"}")
+                _messages.emit("Ошибка $label: ${err.message ?: "нет связи"}")
             }
         }
     }

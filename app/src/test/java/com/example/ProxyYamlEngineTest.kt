@@ -10,6 +10,7 @@ import com.example.parser.DeepLinkParseOutcome
 import com.example.parser.DefaultPresets
 import com.example.parser.HappIncyParser
 import com.example.parser.ProxyParser
+import com.example.parser.SubscriptionUserAgent
 import com.example.parser.YamlGenerator
 import com.example.security.SecretVaultManager
 import com.example.security.TotpGenerator
@@ -116,14 +117,30 @@ class ProxyYamlEngineTest {
     }
 
     @Test
-    fun parsesHappAndIncyLinks() {
-        val crypt = HappIncyParser.parseLink("happ://crypt5/" + Base64.getEncoder().encodeToString("encrypted-demo-bytes".toByteArray()))
+    fun parsesHappAndIncyLinksAndUserAgents() {
+        val rawCrypt5 = "happ://crypt5/" + Base64.getEncoder().encodeToString("encrypted-demo-bytes".toByteArray()) + "ff"
+        val crypt = HappIncyParser.parseLink(rawCrypt5)
         assertTrue(crypt is DeepLinkParseOutcome.EncryptedHapp)
-        assertEquals("crypt5", (crypt as DeepLinkParseOutcome.EncryptedHapp).version)
+        val c5 = crypt as DeepLinkParseOutcome.EncryptedHapp
+        assertEquals("crypt5", c5.version)
+        assertEquals("Happ", c5.source)
+        assertEquals("ff", c5.markerSuffix)
+        assertEquals(rawCrypt5, c5.originalLink)
+
+        val incyCrypt = HappIncyParser.parseLink("incy://crypt1/" + Base64.getEncoder().encodeToString("incy-bytes".toByteArray()))
+        assertTrue(incyCrypt is DeepLinkParseOutcome.EncryptedHapp)
+        assertEquals("INCY", (incyCrypt as DeepLinkParseOutcome.EncryptedHapp).source)
 
         val happAdd = HappIncyParser.parseLink("happ://add/https%3A%2F%2Fsub.example.org%2Ffeed")
         assertTrue(happAdd is DeepLinkParseOutcome.SubscriptionUrl)
         assertEquals("https://sub.example.org/feed", (happAdd as DeepLinkParseOutcome.SubscriptionUrl).url)
+        assertEquals(SubscriptionUserAgent.HAPP, happAdd.suggestedUserAgent)
+
+        val incyUrl = HappIncyParser.parseLink("https://vpn.example.com/incy/token123")
+        assertTrue(incyUrl is DeepLinkParseOutcome.SubscriptionUrl)
+        assertEquals(SubscriptionUserAgent.INCY, (incyUrl as DeepLinkParseOutcome.SubscriptionUrl).suggestedUserAgent)
+        assertTrue(HappIncyParser.candidateUserAgents("https://vpn.example.com/incy/token123").first().startsWith("INCY/"))
+        assertTrue(HappIncyParser.candidateUserAgents("https://sub.example.com/happ/token123").first().startsWith("Happ/"))
 
         val incyImport = HappIncyParser.parseLink("incy://import/" + Base64.getEncoder().encodeToString("vless://u@h.example.org:443#N".toByteArray()))
         assertTrue(incyImport is DeepLinkParseOutcome.DirectContent)

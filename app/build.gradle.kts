@@ -16,8 +16,13 @@ android {
     applicationId = "com.aistudio.clashflow.vrmxkp"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    val appVersionName = (System.getenv("APP_VERSION_NAME") ?: "1.0.0")
+      .trim()
+      .removePrefix("v")
+      .ifBlank { "1.0.0" }
+    val appVersionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+    versionCode = appVersionCode
+    versionName = appVersionName
 
     val safeGitCommit = (System.getenv("GITHUB_SHA") ?: "")
       .take(7)

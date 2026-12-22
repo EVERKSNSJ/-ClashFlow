@@ -18,6 +18,44 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+            VER="${TAG#v}"
+          else
+            # Collect existing vX.Y.Z tags from both GitHub Releases and git tags
+            ALL_TAGS=$( (gh api "repos/${{ github.repository }}/releases" --paginate --jq '.[].tag_name' 2>/dev/null || true; git tag -l 'v*') | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | uniq || true )
+            LAST_TAG=$(echo "$ALL_TAGS" | tail -n 1)
+            if [ -z "$LAST_TAG" ]; then
+              VER="1.0.1"
+            else
+              BASE="${LAST_TAG#v}"
+              IFS='.' read -r MAJ MIN PAT <<< "$BASE"
+              PAT=$((PAT + 1))
+              VER="${MAJ}.${MIN}.${PAT}"
+            fi
+            TAG="v${VER}"
+          fi
+
+          # Ensure monotonic versionCode from MAJOR.MINOR.PATCH
+          IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
+          MAJ=${MAJ:-1}; MIN=${MIN:-0}; PAT=${PAT:-1}
+          CODE=$((MAJ * 10000 + MIN * 100 + PAT))
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "### Версия сборки" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **${TAG}** (versionCode: \`${CODE}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Resolved version: ${TAG} (code ${CODE})"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -62,25 +100,27 @@ jobs:
           fi
 
       - name: Run unit tests
+        env:
+          APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
       - name: Build Debug APK
+        env:
+          APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: ./gradlew :app:assembleDebug --no-daemon
 
       - name: Prepare APK file
         run: |
           APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
           mkdir -p dist
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            cp "$APK_SRC" "dist/ClashFlow-${{ github.ref_name }}.apk"
-          else
-            cp "$APK_SRC" "dist/ClashFlow-latest.apk"
-          fi
+          cp "$APK_SRC" "dist/ClashFlow-${{ steps.version.outputs.tag }}.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
         with:
-          name: ClashFlow-debug-apk
+          name: ClashFlow-${{ steps.version.outputs.tag }}-apk
           path: dist/*.apk
           if-no-files-found: error
 
@@ -90,32 +130,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
+          TAG="${{ steps.version.outputs.tag }}"
+          VER="${{ steps.version.outputs.version_name }}"
           APK_FILE=$(ls dist/*.apk | head -n 1)
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-            TITLE="ClashFlow $TAG"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release upload "$TAG" "$APK_FILE" --clobber
-            else
-              gh release create "$TAG" "$APK_FILE" \
-                --title "$TITLE" \
-                --notes "Автоматическая сборка APK для тега $TAG (commit ${GITHUB_SHA::7})." \
-                --latest
-            fi
+          TITLE="ClashFlow ${TAG}"
+          NOTES="Автоматическая сборка APK ${TAG} из ветки ${{ github.ref_name }} (commit ${GITHUB_SHA::7}, run #${{ github.run_number }})."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" --clobber
           else
-            TAG="latest"
-            TITLE="ClashFlow (последняя сборка)"
-            NOTES="Автоматическая сборка APK из ветки ${{ github.ref_name }} (commit ${GITHUB_SHA::7}, run #${{ github.run_number }})."
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --target "${{ github.sha }}" --latest
-              gh release upload "$TAG" "$APK_FILE" --clobber
-            else
-              gh release create "$TAG" "$APK_FILE" \
-                --title "$TITLE" \
-                --notes "$NOTES" \
-                --target "${{ github.sha }}" \
-                --latest
-            fi
+            gh release create "$TAG" "$APK_FILE" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --target "${{ github.sha }}" \
+              --latest
           fi
           echo "### Готовый релиз" >> "$GITHUB_STEP_SUMMARY"
-          echo "- 📥 [Открыть страницу Releases](https://github.com/${{ github.repository }}/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 📥 [Открыть релиз ${TAG}](https://github.com/${{ github.repository }}/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"

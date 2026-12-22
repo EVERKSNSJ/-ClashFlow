@@ -8,6 +8,8 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -64,11 +67,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.TotpProfile
 import com.example.parser.DeepLinkParseOutcome
 import com.example.parser.HappIncyParser
+import com.example.parser.SubscriptionUserAgent
 import com.example.security.TotpGenerator
 import com.example.security.VaultState
 import com.example.ui.theme.AlertAmber
@@ -85,7 +90,7 @@ fun SecretToolsSection(
     totpProfiles: List<TotpProfile>,
     onUnlockVault: (String) -> Unit,
     onLockVault: () -> Unit,
-    onProcessLink: (String, String) -> Unit,
+    onProcessLink: (String, String, SubscriptionUserAgent) -> Unit,
     onCreateTotp: (String) -> Unit,
     onDeleteTotp: (TotpProfile) -> Unit,
     onMessage: (String) -> Unit,
@@ -254,6 +259,7 @@ fun SecretToolsSection(
             // UNLOCKED SECRET TOOLS
             var linkInput by remember { mutableStateOf("") }
             var rsaPemInput by remember { mutableStateOf("") }
+            var selectedUa by remember { mutableStateOf(SubscriptionUserAgent.AUTO) }
             var showPemField by remember { mutableStateOf(false) }
             var newTotpLabel by remember { mutableStateOf("") }
 
@@ -278,10 +284,11 @@ fun SecretToolsSection(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
+                            modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -293,7 +300,10 @@ fun SecretToolsSection(
                             )
                             Text(
                                 text = "Инструменты доступа",
-                                style = MaterialTheme.typography.titleLarge,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
@@ -303,7 +313,7 @@ fun SecretToolsSection(
                         ) {
                             Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Закрыть")
+                            Text("Закрыть", maxLines = 1, softWrap = false)
                         }
                     }
 
@@ -320,7 +330,7 @@ fun SecretToolsSection(
                         modifier = Modifier.fillMaxWidth().testTag("happ_incy_input"),
                         placeholder = {
                             Text(
-                                "happ://crypt5/... | happ://add/... | incy://add/... | https://...",
+                                "happ://crypt5/... | incy://crypt1/... | https://.../incy/...",
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily)
                             )
                         },
@@ -330,18 +340,49 @@ fun SecretToolsSection(
                         shape = RoundedCornerShape(12.dp)
                     )
 
+                    // User-Agent selector chips (Авто / INCY / Happ / Mihomo)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TextButton(onClick = { showPemField = !showPemField }) {
+                        Text(
+                            text = "UA:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        SubscriptionUserAgent.entries.forEach { ua ->
+                            FilterChip(
+                                selected = selectedUa == ua,
+                                onClick = { selectedUa = ua },
+                                label = { Text(ua.labelRu, maxLines = 1, softWrap = false, fontSize = 11.sp) },
+                                modifier = Modifier.testTag("ua_chip_${ua.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = { showPemField = !showPemField },
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(if (showPemField) "Скрыть RSA ключ" else "RSA PEM ключ (опц.)")
+                            Text(
+                                text = if (showPemField) "Скрыть ключ" else "Ключ PEM / JSON",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Button(
-                            onClick = { onProcessLink(linkInput, rsaPemInput) },
+                            onClick = { onProcessLink(linkInput, rsaPemInput, selectedUa) },
                             enabled = linkInput.isNotBlank() && !isFetching,
                             modifier = Modifier.testTag("extract_happ_incy_button"),
                             shape = RoundedCornerShape(12.dp)
@@ -356,7 +397,7 @@ fun SecretToolsSection(
                                 Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                             Spacer(Modifier.width(6.dp))
-                            Text("Достать серверы")
+                            Text(if (isFetching) "Загрузка…" else "Достать", maxLines = 1, softWrap = false)
                         }
                     }
 
@@ -364,14 +405,14 @@ fun SecretToolsSection(
                         OutlinedTextField(
                             value = rsaPemInput,
                             onValueChange = { rsaPemInput = it },
-                            modifier = Modifier.fillMaxWidth().height(100.dp),
-                            label = { Text("PKCS#8 Private Key PEM для локальной расшифровки") },
+                            modifier = Modifier.fillMaxWidth().height(104.dp),
+                            label = { Text("PKCS#8 Private Key PEM или crypt5-keys.json") },
                             textStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
                             shape = RoundedCornerShape(12.dp)
                         )
                     }
 
-                    // Reference helper when crypt1-5 container needs Happ decryptor tool
+                    // Reference helper when crypt1-5 container needs key or Happ decryptor tool
                     if (lastHappHint != null) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -382,8 +423,9 @@ fun SecretToolsSection(
                                 modifier = Modifier.padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                val markerLabel = if (lastHappHint.markerSuffix.isNotEmpty()) " • =${lastHappHint.markerSuffix}" else ""
                                 Text(
-                                    text = "Happ ${lastHappHint.version} • ${lastHappHint.payloadBytes} байт",
+                                    text = "${lastHappHint.source} ${lastHappHint.version} • ${lastHappHint.payloadBytes} байт$markerLabel",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = AlertAmber
                                 )
@@ -392,24 +434,34 @@ fun SecretToolsSection(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
-                                        onClick = { openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_WEB) },
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            copyText(
+                                                "Encrypted Link",
+                                                lastHappHint.originalLink,
+                                                "Ссылка скопирована — вставьте её на сайте"
+                                            )
+                                            openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_WEB)
+                                        },
                                         shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(1.35f)
                                     ) {
                                         Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Веб-дешифратор", maxLines = 1, fontSize = 12.sp)
+                                        Text("Открыть сайт", maxLines = 1, softWrap = false, fontSize = 12.sp)
                                     }
                                     OutlinedButton(
                                         onClick = { openExternalUrl(HappIncyParser.HAPP_DECRYPTOR_GITHUB) },
                                         shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.weight(0.9f)
                                     ) {
                                         Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("GitHub", maxLines = 1, fontSize = 12.sp)
+                                        Text("GitHub", maxLines = 1, softWrap = false, fontSize = 12.sp)
                                     }
                                 }
                             }
