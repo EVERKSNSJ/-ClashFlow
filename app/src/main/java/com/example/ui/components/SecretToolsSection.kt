@@ -59,7 +59,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -131,7 +133,7 @@ fun SecretToolsSection(
                             color = MaterialTheme.colorScheme.error
                         )
                         Text(
-                            text = "Превышен лимит из 2 неверных попыток ввода 64-символьного кода.",
+                            text = "Превышен лимит из 2 неверных попыток ввода кода Google Authenticator.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -143,21 +145,9 @@ fun SecretToolsSection(
         !vaultState.isUnlocked -> {
             var inputCode by remember { mutableStateOf("") }
             var showCode by remember { mutableStateOf(false) }
-            val trimmed = inputCode.trim().replace(" ", "")
-            val validInputLength = when {
-                vaultState.isTotpConfigured && trimmed.length == 6 && trimmed.all { it.isDigit() } -> true
-                vaultState.isHashConfigured && trimmed.length == 64 -> true
-                !vaultState.isConfigured && (trimmed.length == 6 || trimmed.length == 64) -> true
-                else -> false
-            }
-            val labelText = when {
-                vaultState.isTotpConfigured && vaultState.isHashConfigured ->
-                    "Код Google Authenticator (6 цифр) или 64 символа"
-                vaultState.isTotpConfigured ->
-                    "Код из Google Authenticator (${trimmed.length}/6)"
-                else ->
-                    "Код из Google Authenticator (6) или ключ (64): ${trimmed.length}"
-            }
+            val trimmed = inputCode.filter { it.isDigit() }.take(6)
+            val validInputLength = trimmed.length == 6
+            val labelText = "Код Google Authenticator (${trimmed.length}/6)"
 
             Surface(
                 modifier = modifier.fillMaxWidth().testTag("vault_unlock_card"),
@@ -209,12 +199,13 @@ fun SecretToolsSection(
 
                     OutlinedTextField(
                         value = inputCode,
-                        onValueChange = { if (it.length <= 64) inputCode = it },
+                        onValueChange = { raw -> inputCode = raw.filter { it.isDigit() }.take(6) },
                         modifier = Modifier.fillMaxWidth().testTag("vault_code_input"),
                         label = { Text(labelText) },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         visualTransformation = if (showCode) VisualTransformation.None else PasswordVisualTransformation(),
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                        textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFamily, letterSpacing = 4.sp),
                         trailingIcon = {
                             IconButton(onClick = { showCode = !showCode }) {
                                 Icon(
@@ -228,7 +219,7 @@ fun SecretToolsSection(
 
                     if (!vaultState.isConfigured) {
                         Text(
-                            text = "Доступ выдаёт только владелец. Чтобы активировать проверку, добавь VAULT_TOTP_SECRET (Google Authenticator) или VAULT_CODE_HASH в Secrets и пересобери APK.",
+                            text = "Доступ выдаёт только владелец. Чтобы активировать проверку, добавь VAULT_TOTP_SECRET (Google Authenticator) в Secrets и пересобери APK.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

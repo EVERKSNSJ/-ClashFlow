@@ -130,47 +130,51 @@ class ProxyYamlEngineTest {
     }
 
     @Test
-    fun secretVaultLocksForeverAfterTwoWrongAttemptsAndTotpWorks() {
+    fun secretVaultLocksForeverAfterTwoWrongAttemptsWithAuthenticatorOnly() {
         val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val probe = SecretVaultManager(ctx)
-        val ownerCode = probe.generateSecretCode64()
-        val ownerHash = probe.sha256Hex(ownerCode)
-        assertEquals(64, ownerCode.length)
-        assertEquals(64, ownerHash.length)
 
-        // When no owner secret is provided, vault stays closed (NotConfigured)
-        val unconfiguredVault = SecretVaultManager(ctx, expectedHashHexOverride = "", totpSecretOverride = "")
+        // When no owner TOTP secret is provided, vault stays closed (NotConfigured)
+        val unconfiguredVault = SecretVaultManager(ctx, totpSecretOverride = "")
         assertFalse(unconfiguredVault.readState(false).isConfigured)
-        assertEquals(UnlockResult.NotConfigured, unconfiguredVault.verifyAndUnlock(ownerCode))
+        assertEquals(UnlockResult.NotConfigured, unconfiguredVault.verifyAndUnlock("123456"))
 
         // Google Authenticator TOTP unlock check
         val totpSecret = TotpGenerator.generateBase32Secret(20)
         val fixedEpoch = 1_700_000_010L
         val validTotp = TotpGenerator.generateCode(totpSecret, fixedEpoch)
-        val totpVault = SecretVaultManager(ctx, expectedHashHexOverride = "", totpSecretOverride = totpSecret)
-        assertTrue(totpVault.readState(false).isTotpConfigured)
-        assertEquals(UnlockResult.Success, totpVault.verifyAndUnlock(validTotp, fixedEpoch))
+        val vault = SecretVaultManager(ctx, totpSecretOverride = totpSecret)
+        assertTrue(vault.readState(false).isTotpConfigured)
+        assertEquals(UnlockResult.Success, vault.verifyAndUnlock(validTotp, fixedEpoch))
 
-        // Owner-configured hash build verifies matching 64-char code
-        val vault = SecretVaultManager(ctx, expectedHashHexOverride = ownerHash, totpSecretOverride = "")
-        assertTrue(vault.readState(false).isHashConfigured)
-        assertEquals(UnlockResult.Success, vault.verifyAndUnlock(ownerCode))
+        // Wrong length does not consume attempt
+        val wrongLen = vault.verifyAndUnlock("123", fixedEpoch)
+        assertTrue(wrongLen is UnlockResult.WrongLength)
+        assertEquals(2, vault.readState(false).remainingAttempts)
 
         // Wrong attempt 1 -> 1 remaining
-        val r1 = vault.verifyAndUnlock("a".repeat(64))
+        val badCode = if (validTotp == "000000") "999999" else "000000"
+        val r1 = vault.verifyAndUnlock(badCode, fixedEpoch)
         assertTrue(r1 is UnlockResult.WrongCode)
         assertEquals(1, (r1 as UnlockResult.WrongCode).remainingAttempts)
 
         // Wrong attempt 2 -> Permanently locked forever
-        val r2 = vault.verifyAndUnlock("b".repeat(64))
+        val r2 = vault.verifyAndUnlock(badCode, fixedEpoch)
         assertEquals(UnlockResult.PermanentlyLocked, r2)
-        assertEquals(UnlockResult.PermanentlyLocked, vault.verifyAndUnlock(ownerCode))
+        assertEquals(UnlockResult.PermanentlyLocked, vault.verifyAndUnlock(validTotp, fixedEpoch))
 
         // RFC 6238 TOTP smoke check (6 digits, consistent within same 30s window)
         val codeB = TotpGenerator.generateCode(totpSecret, 1_700_000_020L)
         assertEquals(6, validTotp.length)
         assertEquals(validTotp, codeB)
         assertTrue(TotpGenerator.buildOtpAuthUri("User1", totpSecret).startsWith("otpauth://totp/ClashFlow:User1?secret="))
+    }
+
+    @Test
+    fun mainActivityStartsWithoutCrash() {
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        assertTrue(activity.window != null)
+        controller.pause().stop().destroy()
     }
 
     @Test

@@ -10,18 +10,16 @@ import javax.crypto.spec.SecretKeySpec
 
 data class VaultState(
     val isTotpConfigured: Boolean = false,
-    val isHashConfigured: Boolean = false,
     val isUnlocked: Boolean = false,
     val isPermanentlyLocked: Boolean = false,
     val failedAttempts: Int = 0,
     val maxAttempts: Int = MAX_ATTEMPTS
 ) {
-    val isConfigured: Boolean get() = isTotpConfigured || isHashConfigured
+    val isConfigured: Boolean get() = isTotpConfigured
     val remainingAttempts: Int get() = (maxAttempts - failedAttempts).coerceAtLeast(0)
 
     companion object {
         const val MAX_ATTEMPTS = 2
-        const val REQUIRED_CODE_LENGTH = 64
         const val REQUIRED_TOTP_LENGTH = 6
     }
 }
@@ -37,24 +35,16 @@ sealed class UnlockResult {
 /**
  * Owner-only access gate:
  * - No self-setup inside the app.
- * - Supports Google Authenticator TOTP 6-digit codes via BuildConfig.VAULT_TOTP_SECRET
- *   AND/OR a 64-char owner secret code verified against BuildConfig.VAULT_CODE_HASH (SHA-256).
- * - Both values are injected at build time from AI Studio / GitHub Secrets.
+ * - Accepts 6-digit Google Authenticator TOTP codes verified against BuildConfig.VAULT_TOTP_SECRET.
+ * - The secret is injected at build time from AI Studio / GitHub Secrets.
  * - After 2 wrong attempts, access is permanently locked on this device.
  */
 class SecretVaultManager(
     context: Context,
-    private val expectedHashHexOverride: String? = null,
     private val totpSecretOverride: String? = null
 ) {
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val random = SecureRandom()
-
-    private fun configuredHashHex(): String {
-        val raw = (expectedHashHexOverride ?: BuildConfig.VAULT_CODE_HASH).trim().lowercase()
-        return if (raw.length == 64 && raw.all { it in '0'..'9' || it in 'a'..'f' }) raw else ""
-    }
 
     private fun configuredTotpSecret(): String {
         val raw = (totpSecretOverride ?: BuildConfig.VAULT_TOTP_SECRET)
@@ -68,26 +58,13 @@ class SecretVaultManager(
 
     fun readState(currentlyUnlocked: Boolean): VaultState {
         val totpOk = configuredTotpSecret().isNotEmpty()
-        val hashOk = configuredHashHex().isNotEmpty()
         val lockedForever = prefs.getBoolean(KEY_LOCKED_FOREVER, false)
         return VaultState(
             isTotpConfigured = totpOk,
-            isHashConfigured = hashOk,
-            isUnlocked = (totpOk || hashOk) && currentlyUnlocked && !lockedForever,
+            isUnlocked = totpOk && currentlyUnlocked && !lockedForever,
             isPermanentlyLocked = lockedForever,
             failedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0)
         )
-    }
-
-    fun generateSecretCode64(): String {
-        val bytes = ByteArray(32)
-        random.nextBytes(bytes)
-        return bytes.joinToString("") { "%02x".format(it) }
-    }
-
-    fun sha256Hex(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
     }
 
     fun verifyAndUnlock(
@@ -98,54 +75,33 @@ class SecretVaultManager(
             return UnlockResult.PermanentlyLocked
         }
         val totpSecret = configuredTotpSecret()
-        val expectedHash = configuredHashHex()
-        if (totpSecret.isEmpty() && expectedHash.isEmpty()) {
+        if (totpSecret.isEmpty()) {
             return UnlockResult.NotConfigured
         }
 
         val normalized = input.trim().replace(" ", "")
 
-        // 1. Check 6-digit Google Authenticator TOTP code (±1 step for clock skew)
-        if (totpSecret.isNotEmpty() && normalized.length == VaultState.REQUIRED_TOTP_LENGTH && normalized.all { it.isDigit() }) {
-            val matched = (-1L..1L).any { offset ->
-                val expected = TotpGenerator.generateCode(
-                    base32Secret = totpSecret,
-                    epochSeconds = epochSeconds + (offset * 30L)
-                )
-                MessageDigest.isEqual(
-                    expected.toByteArray(Charsets.US_ASCII),
-                    normalized.toByteArray(Charsets.US_ASCII)
-                )
-            }
-            return if (matched) {
-                prefs.edit().putInt(KEY_FAILED_ATTEMPTS, 0).apply()
-                UnlockResult.Success
-            } else {
-                recordFailure()
-            }
+        if (normalized.length != VaultState.REQUIRED_TOTP_LENGTH || !normalized.all { it.isDigit() }) {
+            return UnlockResult.WrongLength(normalized.length, "6 цифр из Google Authenticator")
         }
 
-        // 2. Check 64-character owner secret code via SHA-256
-        if (expectedHash.isNotEmpty() && normalized.length == VaultState.REQUIRED_CODE_LENGTH) {
-            val candidate = sha256Hex(normalized)
-            return if (MessageDigest.isEqual(
-                    expectedHash.toByteArray(Charsets.US_ASCII),
-                    candidate.toByteArray(Charsets.US_ASCII)
-                )
-            ) {
-                prefs.edit().putInt(KEY_FAILED_ATTEMPTS, 0).apply()
-                UnlockResult.Success
-            } else {
-                recordFailure()
-            }
+        val matched = (-1L..1L).any { offset ->
+            val expected = TotpGenerator.generateCode(
+                base32Secret = totpSecret,
+                epochSeconds = epochSeconds + (offset * 30L)
+            )
+            MessageDigest.isEqual(
+                expected.toByteArray(Charsets.US_ASCII),
+                normalized.toByteArray(Charsets.US_ASCII)
+            )
         }
 
-        val expectedHint = when {
-            totpSecret.isNotEmpty() && expectedHash.isNotEmpty() -> "6 цифр (Google Authenticator) или 64 символа"
-            totpSecret.isNotEmpty() -> "6 цифр из Google Authenticator"
-            else -> "64 символа"
+        return if (matched) {
+            prefs.edit().putInt(KEY_FAILED_ATTEMPTS, 0).apply()
+            UnlockResult.Success
+        } else {
+            recordFailure()
         }
-        return UnlockResult.WrongLength(normalized.length, expectedHint)
     }
 
     private fun recordFailure(): UnlockResult {

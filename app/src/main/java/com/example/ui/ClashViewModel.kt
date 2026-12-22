@@ -69,20 +69,6 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     private val repository: ClashRepository
     private val vaultManager = SecretVaultManager(application)
 
-    init {
-        val db = AppDatabase.getInstance(application)
-        repository = ClashRepository(
-            nodeDao = db.proxyNodeDao(),
-            selectorDao = db.selectorGroupDao(),
-            totpDao = db.totpProfileDao(),
-            settingsDao = db.profileSettingsDao()
-        )
-        viewModelScope.launch {
-            repository.ensureDefaultsSeeded()
-        }
-        checkForUpdates(silent = true)
-    }
-
     private val _currentTab = MutableStateFlow(AppTab.PROFILE)
     private val _nodeFilter = MutableStateFlow(NodeFilter.ALL)
     private val _showImportSheet = MutableStateFlow(false)
@@ -99,6 +85,16 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    init {
+        val db = AppDatabase.getInstance(application)
+        repository = ClashRepository(
+            nodeDao = db.proxyNodeDao(),
+            selectorDao = db.selectorGroupDao(),
+            totpDao = db.totpProfileDao(),
+            settingsDao = db.profileSettingsDao()
+        )
+    }
 
     val uiState: StateFlow<ClashUiState> = combine(
         combine(repository.nodes, repository.selectors, repository.totpProfiles, repository.settings) { n, s, t, st ->
@@ -144,6 +140,13 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = ClashUiState(vaultState = vaultManager.readState(false))
     )
+
+    init {
+        viewModelScope.launch {
+            repository.ensureDefaultsSeeded()
+        }
+        checkForUpdates(silent = true)
+    }
 
     private data class DataBundle(
         val nodes: List<ProxyNode>,
@@ -378,7 +381,7 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
             }
             UnlockResult.NotConfigured -> {
                 _vaultState.value = vaultManager.readState(false)
-                _vaultFeedback.value = "Добавь VAULT_TOTP_SECRET или VAULT_CODE_HASH в Secrets и пересобери APK"
+                _vaultFeedback.value = "Добавь VAULT_TOTP_SECRET в Secrets и пересобери APK"
             }
         }
     }
