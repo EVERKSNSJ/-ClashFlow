@@ -19,6 +19,14 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    val safeGitCommit = (System.getenv("GITHUB_SHA") ?: "")
+      .take(7)
+      .filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    val buildRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+    buildConfigField("String", "GITHUB_REPO", "\"EVERKSNSJ/-ClashFlow\"")
+    buildConfigField("String", "GIT_COMMIT", "\"$safeGitCommit\"")
+    buildConfigField("int", "BUILD_RUN_NUMBER", "$buildRunNumber")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

@@ -39,4 +39,11 @@
     <string name="cd_search_yaml">Поиск по YAML</string>
     <string name="cd_hero_banner">Схема объединения прокси-узлов в YAML</string>
     <string name="cd_mobile_banner">Иллюстрация мобильного обхода белых списков</string>
+    <string name="cd_update_available">Доступно обновление приложения</string>
+    <string name="update_section_title">Обновления приложения</string>
+    <string name="update_check_action">Проверить</string>
+    <string name="update_download_apk">Скачать APK</string>
+    <string name="update_open_releases">GitHub Releases</string>
+    <string name="update_checking">Проверяю обновления на GitHub…</string>
+    <string name="update_up_to_date">Установлена актуальная версия</string>
 </resources>

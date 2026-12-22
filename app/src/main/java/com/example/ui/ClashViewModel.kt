@@ -23,6 +23,8 @@ import com.example.security.SecretVaultManager
 import com.example.security.TotpGenerator
 import com.example.security.UnlockResult
 import com.example.security.VaultState
+import com.example.update.AppUpdateChecker
+import com.example.update.UpdateCheckState
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -58,7 +60,8 @@ data class ClashUiState(
     val showImportSheet: Boolean = false,
     val editingNode: ProxyNode? = null,
     val editingSelector: SelectorGroup? = null,
-    val isCreatingSelector: Boolean = false
+    val isCreatingSelector: Boolean = false,
+    val updateState: UpdateCheckState = UpdateCheckState.Idle
 )
 
 class ClashViewModel(application: Application) : AndroidViewModel(application) {
@@ -77,6 +80,7 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.ensureDefaultsSeeded()
         }
+        checkForUpdates(silent = true)
     }
 
     private val _currentTab = MutableStateFlow(AppTab.PROFILE)
@@ -91,6 +95,7 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
     private val _vaultFeedback = MutableStateFlow<String?>(null)
     private val _lastHappHint = MutableStateFlow<DeepLinkParseOutcome.EncryptedHapp?>(null)
     private val _isFetchingLink = MutableStateFlow(false)
+    private val _updateState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -104,8 +109,9 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         },
         combine(_vaultState, _vaultFeedback, _lastHappHint, _isFetchingLink, _isCreatingSelector) { vs, vf, hint, fetching, creatingSel ->
             VaultUiFlags(vs, vf, hint, fetching, creatingSel)
-        }
-    ) { data, flags, vaultFlags ->
+        },
+        _updateState
+    ) { data, flags, vaultFlags, updateState ->
         val filtered = when (flags.filter) {
             NodeFilter.ALL -> data.nodes
             NodeFilter.VLESS -> data.nodes.filter { it.protocol == ProxyProtocol.VLESS }
@@ -130,7 +136,8 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
             showImportSheet = flags.showImportSheet,
             editingNode = flags.editingNode,
             editingSelector = flags.editingSelector,
-            isCreatingSelector = vaultFlags.creatingSelector
+            isCreatingSelector = vaultFlags.creatingSelector,
+            updateState = updateState
         )
     }.stateIn(
         scope = viewModelScope,
@@ -436,6 +443,29 @@ class ClashViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.deleteTotpProfile(profile.id)
             _messages.emit("TOTP-ключ удалён")
+        }
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        if (_updateState.value is UpdateCheckState.Checking) return
+        viewModelScope.launch {
+            if (!silent) {
+                _updateState.value = UpdateCheckState.Checking
+            }
+            val result = AppUpdateChecker.checkForUpdates()
+            if (silent && result is UpdateCheckState.Error) {
+                // Keep UI quiet on background launch failure (e.g. offline)
+                return@launch
+            }
+            _updateState.value = result
+            if (!silent) {
+                when (result) {
+                    is UpdateCheckState.UpToDate -> _messages.emit("Установлена актуальная версия")
+                    is UpdateCheckState.UpdateAvailable -> _messages.emit(result.reasonRu)
+                    is UpdateCheckState.Error -> _messages.emit(result.messageRu)
+                    else -> Unit
+                }
+            }
         }
     }
 

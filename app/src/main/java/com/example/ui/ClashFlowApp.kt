@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -75,11 +77,14 @@ import com.example.model.SelectorScope
 import com.example.ui.components.ImportNodesSheet
 import com.example.ui.components.NodeEditDialog
 import com.example.ui.components.SelectorEditSheet
+import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.screens.NodesScreen
 import com.example.ui.screens.ProfileHomeScreen
 import com.example.ui.screens.SelectorsScreen
 import com.example.ui.screens.YamlPreviewScreen
 import com.example.ui.theme.ClashThemeTokens
+import com.example.update.AppUpdateChecker
+import com.example.update.UpdateCheckState
 import java.io.File
 
 private data class NavItem(
@@ -108,6 +113,7 @@ fun ClashFlowApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     var pendingSaveContent by remember { mutableStateOf("") }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     val openFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -178,6 +184,19 @@ fun ClashFlowApp(
         }
     }
 
+    val openGitHubUrl: (String) -> Unit = { url ->
+        if (!AppUpdateChecker.isSafeGitHubHttpsUrl(url)) {
+            viewModel.emitMessage("Небезопасная ссылка отклонена")
+        } else {
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                context.startActivity(intent)
+            }.onFailure {
+                viewModel.emitMessage("Не удалось открыть браузер")
+            }
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
 
@@ -222,6 +241,19 @@ fun ClashFlowApp(
                         }
                     },
                     actions = {
+                        val availableUpdate = uiState.updateState as? UpdateCheckState.UpdateAvailable
+                        if (availableUpdate != null && !availableUpdate.isLocalBuildInfo) {
+                            IconButton(
+                                onClick = { showUpdateDialog = true },
+                                modifier = Modifier.testTag("topbar_update_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SystemUpdate,
+                                    contentDescription = stringResource(R.string.cd_update_available),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { viewModel.toggleTheme() },
                             modifier = Modifier.testTag("toggle_theme_button")
@@ -330,6 +362,9 @@ fun ClashFlowApp(
                                     onProcessHappIncy = viewModel::processHappOrIncyLink,
                                     onCreateTotp = viewModel::createTotpProfile,
                                     onDeleteTotp = viewModel::deleteTotpProfile,
+                                    onCheckUpdates = { viewModel.checkForUpdates(silent = false) },
+                                    onDownloadApk = openGitHubUrl,
+                                    onOpenReleases = openGitHubUrl,
                                     onMessage = viewModel::emitMessage
                                 )
                                 AppTab.NODES -> NodesScreen(
@@ -396,6 +431,16 @@ fun ClashFlowApp(
             onDismiss = { viewModel.openSelectorEditor(null) },
             onSave = viewModel::saveSelector,
             onDelete = viewModel::deleteCustomSelector
+        )
+    }
+
+    val availableDialogState = uiState.updateState as? UpdateCheckState.UpdateAvailable
+    if (showUpdateDialog && availableDialogState != null) {
+        UpdateAvailableDialog(
+            state = availableDialogState,
+            onDismiss = { showUpdateDialog = false },
+            onDownloadApk = openGitHubUrl,
+            onOpenReleases = openGitHubUrl
         )
     }
 }

@@ -14,6 +14,8 @@ import com.example.parser.YamlGenerator
 import com.example.security.SecretVaultManager
 import com.example.security.TotpGenerator
 import com.example.security.UnlockResult
+import com.example.update.AppUpdateChecker
+import com.example.update.UpdateCheckState
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -169,5 +171,55 @@ class ProxyYamlEngineTest {
         assertEquals(6, validTotp.length)
         assertEquals(validTotp, codeB)
         assertTrue(TotpGenerator.buildOtpAuthUri("User1", totpSecret).startsWith("otpauth://totp/ClashFlow:User1?secret="))
+    }
+
+    @Test
+    fun updateCheckerParsesGitHubReleaseAndComparesVersionsAndBuilds() {
+        val rollingJson = """
+            {
+              "tag_name": "latest",
+              "name": "ClashFlow (последняя сборка)",
+              "body": "Автоматическая сборка APK из ветки main (commit abc1234, run #8).",
+              "html_url": "https://github.com/EVERKSNSJ/-ClashFlow/releases/tag/latest",
+              "published_at": "2026-12-22T10:15:00Z",
+              "assets": [
+                {
+                  "name": "ClashFlow-latest.apk",
+                  "size": 20237516,
+                  "browser_download_url": "https://github.com/EVERKSNSJ/-ClashFlow/releases/download/latest/ClashFlow-latest.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val rollingInfo = AppUpdateChecker.parseReleaseJson(rollingJson)!!
+        assertEquals("latest", rollingInfo.tagName)
+        assertEquals(8, rollingInfo.remoteRunNumber)
+        assertEquals("abc1234", rollingInfo.remoteCommit)
+        assertEquals("ClashFlow-latest.apk", rollingInfo.apkName)
+
+        // Older CI run -> UpdateAvailable
+        val newerRun = AppUpdateChecker.evaluateRelease(rollingInfo, "1.0", currentRunNumber = 6, currentCommit = "1112222")
+        assertTrue(newerRun is UpdateCheckState.UpdateAvailable)
+        assertFalse((newerRun as UpdateCheckState.UpdateAvailable).isLocalBuildInfo)
+
+        // Same CI run and commit -> UpToDate
+        val sameRun = AppUpdateChecker.evaluateRelease(rollingInfo, "1.0", currentRunNumber = 8, currentCommit = "abc1234")
+        assertTrue(sameRun is UpdateCheckState.UpToDate)
+
+        // Local/AI Studio build -> UpdateAvailable marked as local build info
+        val localBuild = AppUpdateChecker.evaluateRelease(rollingInfo, "1.0", currentRunNumber = 0, currentCommit = "")
+        assertTrue(localBuild is UpdateCheckState.UpdateAvailable)
+        assertTrue((localBuild as UpdateCheckState.UpdateAvailable).isLocalBuildInfo)
+
+        // Semver tag comparison
+        val semverInfo = rollingInfo.copy(tagName = "v1.2.0")
+        assertTrue(AppUpdateChecker.evaluateRelease(semverInfo, "1.0", 0, "") is UpdateCheckState.UpdateAvailable)
+        assertTrue(AppUpdateChecker.evaluateRelease(semverInfo, "1.2.0", 0, "") is UpdateCheckState.UpToDate)
+
+        // Reject untrusted URLs
+        assertTrue(AppUpdateChecker.isSafeGitHubHttpsUrl("https://github.com/EVERKSNSJ/-ClashFlow/releases/download/latest/ClashFlow-latest.apk"))
+        assertFalse(AppUpdateChecker.isSafeGitHubHttpsUrl("http://github.com/EVERKSNSJ/-ClashFlow"))
+        assertFalse(AppUpdateChecker.isSafeGitHubHttpsUrl("https://evil.example.com/fake.apk"))
     }
 }

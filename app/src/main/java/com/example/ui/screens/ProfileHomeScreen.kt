@@ -52,6 +52,7 @@ import com.example.R
 import com.example.model.ConfigTarget
 import com.example.model.TotpProfile
 import com.example.ui.ClashUiState
+import com.example.ui.components.AppUpdateCard
 import com.example.ui.components.SecretToolsSection
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SignalCyan
@@ -70,6 +71,9 @@ fun ProfileHomeScreen(
     onProcessHappIncy: (String, String) -> Unit,
     onCreateTotp: (String) -> Unit,
     onDeleteTotp: (TotpProfile) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadApk: (String) -> Unit,
+    onOpenReleases: (String) -> Unit,
     onMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -257,6 +261,16 @@ fun ProfileHomeScreen(
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
             }
+        }
+
+        // In-app update check (GitHub Releases)
+        item {
+            AppUpdateCard(
+                updateState = uiState.updateState,
+                onCheckUpdates = onCheckUpdates,
+                onDownloadApk = onDownloadApk,
+                onOpenReleases = onOpenReleases
+            )
         }
 
         // Secret 64-char code & unlocked Happ / INCY / TOTP tools
